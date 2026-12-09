@@ -8,6 +8,7 @@ sampling, or elicitation for baseline functionality.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from collections.abc import Mapping
@@ -100,7 +101,8 @@ def _call(method: str, params: Mapping[str, Any], *, timeout_s: float) -> dict[s
     description=(
         "Discover observable applications and windows, or inspect one application and return a "
         "structured observation with an opaque app_ref, window refs, indexed elements, coverage "
-        "limitations, and an optional scoped screenshot. Observation is authorized like input."
+        "limitations, and an optional scoped screenshot. Observation is authorized like input. "
+        "Limits: max_elements <= 500, max_depth <= 32."
     ),
 )
 def desktop_inspect(
@@ -132,10 +134,12 @@ def desktop_inspect(
     structured_output=False,
     description=(
         "Preferred for routine desktop use: supply task with goal, app_ref, window_refs, optional "
-        "texts (named exact strings), secret_texts (named strings Jev never sees), hotkeys (chords), "
+        "texts (named exact strings) and secret_texts (named strings Jev never sees), at most 16 "
+        "values together, hotkeys (at most 8 chords), "
         "max_actions (default 20), max_model_decisions "
-        "(default 40), max_elements (default 180), max_depth (default 12), and timeout_seconds "
-        "(default 60). Jev observes and acts locally until done or blocked. Returns final observation "
+        "(default 40), max_elements (default 180, at most 500), max_depth (default 12, at most 32), "
+        "and timeout_seconds (default 60, at most 120). "
+        "Jev observes and acts locally until done or blocked. Returns final observation "
         "and action/timing/token metrics without requiring a caller turn per action. "
         "Alternatively, a predefined workflow or automated test takes a specification "
         "(application identity, required steps, assertions, fixtures, limits) and returns execution "
@@ -181,6 +185,9 @@ def desktop_run(
     description=(
         "Click, type, select, scroll, focus a window, or send keys from a current inspection. "
         "Supply snapshot_id, access_token, window_ref, and an observed element_id when needed. "
+        "For screenshot-based CLICK, TOGGLE, or SCROLL, supply point instead of element_id with "
+        "exact keys: evidence_id, source_rect ({left, top, right, bottom}), scale, image_width, "
+        "image_height, geometry_epoch (from screenshot.geometry.epoch), x, and y in image pixels. "
         "Alternatively, supply target_description for Jev to choose a control using a TypeSafe key. "
         "No run or test definition is required. Inspect again after each action. For an existing "
         "predefined run, supply run_id, resume_token, and step_id instead."
@@ -248,7 +255,12 @@ def desktop_stop(
         # Clearing is deliberately not offered here: the agent being halted must not undo the halt.
         from ..ownership import emergency_signal
 
-        return _content({"emergency_stop": "set", "ok": emergency_signal()})
+        signaled = emergency_signal()
+        if _client is not None and _client._session_id is not None:
+            # The kernel event already blocks further dispatch even if the broker is busy.
+            with contextlib.suppress(Exception):
+                _client.call("stop", {"emergency": True}, timeout_s=2.0)
+        return _content({"emergency_stop": "set", "ok": signaled})
     params: dict[str, Any] = {"resume_token": resume_token}
     if run_id:
         params["run_id"] = run_id

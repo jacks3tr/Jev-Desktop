@@ -30,13 +30,17 @@ def encode_png(width: int, height: int, bgra: bytes) -> bytes:
     expected = width * height * 4
     if len(bgra) != expected:
         raise DriverError(f"pixel buffer is {len(bgra)} bytes, expected {expected}")
-    rows = bytearray()
+    rgba = bytearray(bgra)
+    rgba[0::4], rgba[2::4] = rgba[2::4], rgba[0::4]  # BGRA -> RGBA
+    rgba[3::4] = b"\xff" * (width * height)  # GDI's unused alpha byte is not image transparency.
     stride = width * 4
+    view = memoryview(rgba)
+    rows = bytearray(height * (stride + 1))
+    row_out = stride + 1
     for y in range(height):
-        row = bytearray(bgra[y * stride : (y + 1) * stride])
-        row[0::4], row[2::4] = row[2::4], row[0::4]  # BGRA -> RGBA
-        row[3::4] = b"\xff" * width  # GDI's unused alpha byte is not image transparency.
-        rows += b"\x00" + row
+        dest = y * row_out
+        rows[dest] = 0
+        rows[dest + 1 : dest + row_out] = view[y * stride : (y + 1) * stride]
 
     def chunk(tag: bytes, payload: bytes) -> bytes:
         return (
@@ -47,7 +51,7 @@ def encode_png(width: int, height: int, bgra: bytes) -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+        + chunk(b"IDAT", zlib.compress(memoryview(rows), 3))
         + chunk(b"IEND", b"")
     )
 
@@ -71,6 +75,19 @@ def tile_checksums(
                 crc = zlib.crc32(view[y * stride + left * 4 : y * stride + min(left + TILE, width) * 4], crc)
             sums[(origin[0] + left // TILE, origin[1] + top // TILE)] = crc
     return sums
+
+
+def crop_bgra(width: int, height: int, bgra: bytes, left: int, top: int, right: int, bottom: int) -> bytes:
+    """Slice a sub-rectangle from a full-resolution top-down BGRA frame."""
+    stride = width * 4
+    view = memoryview(bgra)
+    row_left, row_right = left * 4, right * 4
+    out = bytearray((bottom - top) * (row_right - row_left))
+    row_bytes = row_right - row_left
+    for index, y in enumerate(range(top, bottom)):
+        start = index * row_bytes
+        out[start : start + row_bytes] = view[y * stride + row_left : y * stride + row_right]
+    return bytes(out)
 
 
 @dataclass
@@ -114,18 +131,13 @@ class ScreenCapture:
             raise DriverError("capture region is off-screen")
         scale = min(1.0, max_dimension / max(source.width, source.height))
         buffer = self.grab_bgra(source)
+        if scale < 1.0:
+            target_width = max(1, int(source.width * scale))
+            target_height = max(1, int(source.height * scale))
+            scaled = _downscale(source.width, source.height, buffer, target_width, target_height)
+            if scaled:
+                return RawCapture(png=scaled, source_rect=source, scale=scale, geometry=self.geometry(), bgra=buffer)
         full = encode_png(source.width, source.height, buffer)
-        if scale >= 1.0:
-            return RawCapture(png=full, source_rect=source, scale=1.0, geometry=self.geometry(), bgra=buffer)
-
-        # Downscaling through GDI applies dithering, which sometimes compresses worse than the
-        # original. Measured on a 720x520 window: 9.2 kB full, 23.9 kB at 0.4. Keep whichever
-        # encoding is actually smaller, and report the scale that produced it.
-        target_width = max(1, int(source.width * scale))
-        target_height = max(1, int(source.height * scale))
-        scaled = _downscale(source.width, source.height, buffer, target_width, target_height)
-        if scaled and len(scaled) < len(full):
-            return RawCapture(png=scaled, source_rect=source, scale=scale, geometry=self.geometry(), bgra=buffer)
         return RawCapture(png=full, source_rect=source, scale=1.0, geometry=self.geometry(), bgra=buffer)
 
     def grab_bgra(self, source: Rect) -> bytes:

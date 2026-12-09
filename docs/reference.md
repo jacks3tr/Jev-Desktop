@@ -2,14 +2,19 @@
 
 ## Data and storage
 
-Jev decisions send scoped application observations to TypeSafe. Declared secret values are
-redacted and password fields withheld, but other sensitive application content can remain
-visible. Select only the application and windows you intend to expose. Shared application
-hosts require explicit window references. Same-user processes are outside the security boundary.
+Jev decisions send scoped application observations to TypeSafe. Declared secret values,
+password fields, and URL-embedded credentials (userinfo, sensitive query parameters, and
+fragments such as `#password=...`) are redacted or withheld, but other sensitive application
+content can remain visible. Select only the application and windows you intend to expose. Shared
+application hosts require explicit window references. Same-user processes are outside the
+security boundary.
 
-Screenshots require a foreground scoped window without overlapping windows. Coordinate actions
-check screenshot freshness and geometry before input. Screenshots do not classify arbitrary
-sensitive content. Use `inspect --no-screenshot` or MCP `screenshot: false` to skip capture.
+Screenshots require a foreground scoped window without overlapping application windows. Default
+window captures automatically trim always-on-top taskbar strips so slight taskbar overlap still
+captures the visible portion; explicit crops under the taskbar or any other covering window are
+refused. Coordinate actions check screenshot freshness and geometry before input. Screenshots do
+not classify arbitrary sensitive content. Use `inspect --no-screenshot` or MCP
+`include_screenshot: false` to skip capture.
 
 Evidence defaults to 256 MiB per run and 2 GiB total. Ordinary evidence expires after seven
 days; failure and visual-assistance evidence stays until size limits require removal. Cleanup
@@ -21,9 +26,11 @@ SQLite journal. Keep all local records out of the public repository.
 `desktop_run(task=...)` keeps the observation and action loop inside the broker. Provide a
 `goal`, `app_ref`, explicit `window_refs`, optional named `texts` and `secret_texts`, and
 allowed `hotkeys`. `texts` values are sent to the TypeSafe API with the observation.
-`secret_texts` values are typed like `texts`, but Jev sees only their names and lengths, and
-they are redacted from observations sent to the model. Together they hold at most 16 uniquely
-named strings. Both are kept in the local journal with the run. The CLI accepts the same object with `run --task file.json`. See the
+`secret_texts` values are typed like `texts`, but Jev sees only their names and lengths, they
+are redacted from observations sent to the model, and their plaintext values stay in broker
+memory rather than being written to the local journal. Together they hold at most 16 uniquely
+named strings; `hotkeys` holds at most 8 chords. `texts` are kept in the local journal with the
+run. The CLI accepts the same object with `run --task file.json`. See the
 [Calculator](../examples/calculator.json) and [Chrome](../examples/browser.json) tasks.
 
 Defaults are 20 actions, 40 decisions, and 60 seconds; `timeout_seconds` may not exceed 120.
@@ -63,7 +70,8 @@ next action pauses with the first one's detail. If the result remains unclear, i
 window or request a screenshot.
 
 Paused tasks resume with `run_id` and `resume_token` within their original total budgets.
-A goal-task result summarizes its final controls without per-control geometry; inspect again before a direct action.
+A goal-task result summarizes its final controls without per-control geometry and truncates very
+long field text; inspect again before a direct action.
 A broker restart requires a new task and fresh references. Use direct actions for recovery;
 a new task is needed if its goal or supplied inputs change. This path preserves the desktop
 lease, native guards, cancellation, and no-replay journal without requiring a test definition.
@@ -73,13 +81,14 @@ lease, native guards, cancellation, and no-replay journal without requiring a te
 Call `desktop_inspect` to discover an application, then inspect its `app_ref` and explicit
 `window_refs`. Without `app_ref`, `query` filters applications by executable path or window
 title. With `app_ref`, `query` returns up to `max_elements` elements whose name, value, text, or
-path contains it. The search walks up to 10,000 nodes, a quarter more for content outside the
-window, or 8 seconds and keeps up to 500 matches; the truncation notes `traversal node budget
-reached` and `query search time limit reached` mean it was incomplete, so an empty result does
-not prove absence. A query result holds only the
-matches, so inspect without `query` to act on controls around them. Returned observations omit rows
-with no name, value, text, operation, or focus, and context texts already shown by an element;
-Jev still receives them. Call `desktop_act` with the returned `snapshot_id`, `access_token`, `window_ref`,
+path contains it. The search walks up to 10,000 nodes, a quarter more for off-screen content
+within the window, or 8 seconds and keeps up to 500 matches; the truncation notes `traversal node
+budget reached` and `query search time limit reached` mean it was incomplete, so an empty result
+does not prove absence. A query result holds only the matches, so inspect without `query` to act
+on controls around them. Returned observations omit rows with no name, value, text, operation, or
+focus, and context texts already shown by an element or belonging to an element that is not
+returned; Jev still receives them. Call `desktop_act` with the returned `snapshot_id`,
+`access_token`, `window_ref`,
 operation, and control reference or screenshot point. Alternatively, use `target_description`
 for Jev to choose a compatible control. That option requires a TypeSafe key. Supply `text`, `option_label`, `hotkey`,
 or `scroll` as appropriate. No run, specification, assertions, or build hash is required.

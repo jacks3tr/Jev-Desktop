@@ -56,6 +56,7 @@ from .contracts import (
     native_deadline,
     new_id,
     now,
+    sanitize_url_secrets,
     validate_id,
 )
 from .evidence import EvidenceStore
@@ -111,7 +112,8 @@ def caller_view(snapshot: Snapshot, *, limit: int, query: str = "") -> dict[str,
     """Elements, context, and truncation as callers see them; the model and verification read the snapshot.
 
     Rows without a name, value, text, operation, or focus are layout structure: bulk, not meaning.
-    Context texts already carried by a returned element are dropped for the same reason.
+    Context texts already carried by a returned element, or belonging to elements omitted by the
+    limit or query, are dropped for the same reason.
     """
     elements = [e for e in snapshot.elements if e.name or e.value or e.text or e.operations or e.focused]
     truncation = list(snapshot.truncation)
@@ -122,8 +124,13 @@ def caller_view(snapshot: Snapshot, *, limit: int, query: str = "") -> dict[str,
     shown = elements[:limit]
     context = dict(snapshot.context)
     if "texts" in context:
+        shown_ids = {e.element_id for e in shown}
         represented = {part for e in shown for part in (e.name, e.value, e.text) if part}
-        context["texts"] = [item for item in context["texts"] or [] if item.get("text") not in represented]
+        context["texts"] = [
+            item
+            for item in context["texts"] or []
+            if item.get("element_id") in shown_ids and item.get("text") not in represented
+        ]
     return {"elements": [e.to_json() for e in shown], "context": context, "truncation": truncation}
 
 
@@ -315,26 +322,43 @@ class Runtime:
         if not spec.steps and not spec.assertions and spec.purpose is not Purpose.TASK:
             raise ContractError("a run needs at least one required step or assertion")
         self._validate_spec(spec)
+        # Task secret_texts live in memory only so plaintext secrets are never written to SQLite.
+        in_memory_secrets: dict[str, str] = {}
+        secret_lengths: dict[str, int] = {}
+        fixture_fingerprints: dict[str, str] = {}
+        sanitized_fixtures = dict(spec.fixtures)
+        for name, value in spec.fixtures.items():
+            if name.startswith("secret:") and isinstance(value, str):
+                in_memory_secrets[name] = value
+                secret_lengths[name] = len(value)
+                fixture_fingerprints[name] = keyed_fingerprint(self.config.fingerprint_secret, value)
+                sanitized_fixtures[name] = None
+        persisted_spec = replace(spec, fixtures=sanitized_fixtures) if in_memory_secrets else spec
         run_id = new_id("run")
+        summary: dict[str, Any] = {"owner_session": session_id}
+        if in_memory_secrets:
+            summary["secret_lengths"] = secret_lengths
+            summary["fixture_fingerprints"] = fixture_fingerprints
         state = _RunState(
             run_id=run_id,
-            spec=spec,
-            spec_digest=spec.frozen_digest(),
+            spec=persisted_spec,
+            spec_digest=persisted_spec.frozen_digest(),
             status=RunStatus.CREATED.value,
             resume_token=new_id("resume"),
             started_at=self.config.clock(),
-            summary={"owner_session": session_id},
+            supplied_fixtures=in_memory_secrets,
+            summary=summary,
         )
         self.journal.put_run(
             run_id=run_id,
             spec_digest=state.spec_digest,
-            spec_json=json.dumps(spec.to_json(), ensure_ascii=False),
+            spec_json=json.dumps(persisted_spec.to_json(), ensure_ascii=False),
             status=state.status,
             state_json=json.dumps(state.to_json(), ensure_ascii=False),
             resume_token=state.resume_token,
         )
         self.journal.append_trace(
-            run_id, "run_created", {"spec_digest": state.spec_digest, "limits": spec.limits.to_json()}
+            run_id, "run_created", {"spec_digest": state.spec_digest, "limits": persisted_spec.limits.to_json()}
         )
         self._state[run_id] = state
         return {"run_id": run_id, "resume_token": state.resume_token, "spec_digest": state.spec_digest}
@@ -578,7 +602,7 @@ class Runtime:
         return {
             "run_id": run_id,
             "receipt": receipt.to_json(),
-            "observation": self._observation_summary(observation),
+            "observation": self._observation_summary(observation, state),
             "resume_token": state.resume_token,
         }
 
@@ -608,6 +632,7 @@ class Runtime:
         last_toggled: _ToggledControl | None = None
         escalated = False
         auto_focused = False
+        done_refreshes = 0
         while True:
             self.ownership.checkpoint(
                 run_id=state.run_id,
@@ -620,7 +645,7 @@ class Runtime:
                 value_target = None
                 snapshot = self._observe(state)
                 continue
-            state.summary["task_observation"] = self._observation_summary(snapshot)
+            state.summary["task_observation"] = self._observation_summary(snapshot, state)
             if self.config.clock() >= state.slice_deadline:
                 return self._pause(state, Reason.BUDGET_EXHAUSTED.value, self._deadline_budget(state))
             if state.decisions >= state.spec.limits.max_model_decisions:
@@ -736,9 +761,10 @@ class Runtime:
                             [("up", 3), ("down", -3)]
                             if operation is Operation.SCROLL
                             else [
-                                (name, value)
-                                for name, value in state.spec.fixtures.items()
+                                (name, resolved)
+                                for name in state.spec.fixtures
                                 if name.startswith(("text:", "secret:"))
+                                and (resolved := self._fixture_value(state, name)) is not None
                             ]
                         )
                         if operation is not Operation.SCROLL and len(values) > 1:
@@ -818,21 +844,24 @@ class Runtime:
                 contexts = [context for context in contexts if context.operation is Operation.FOCUS_WINDOW]
             if value_target is not None:
                 choices = []
-                for name, value in state.spec.fixtures.items():
+                for name in state.spec.fixtures:
                     if not name.startswith(("text:", "secret:")):
+                        continue
+                    fixture_val = self._fixture_value(state, name)
+                    if fixture_val is None:
                         continue
                     if (
                         value_target.operation is Operation.TYPE_TEXT
-                        and snapshot.element(value_target.element_id).value == value
+                        and snapshot.element(value_target.element_id).value == fixture_val
                     ):
                         continue
                     candidate = replace(
                         value_target,
                         element_id=new_id("cfg"),
                         description=(
-                            f"Enter the secret value {name.removeprefix('secret:')} ({len(value)} characters)"
+                            f"Enter the secret value {name.removeprefix('secret:')} ({len(fixture_val)} characters)"
                             if name.startswith("secret:")
-                            else f"Enter {value!r}, supplied as {name.removeprefix('text:')}"
+                            else f"Enter {fixture_val!r}, supplied as {name.removeprefix('text:')}"
                         ),
                         fixture_ref=name,
                     )
@@ -884,11 +913,14 @@ class Runtime:
                 for name, value in state.spec.fixtures.items()
                 if name.startswith("text:")
             }
-            secret_text = {
-                name.removeprefix("secret:"): f"withheld, {len(value)} characters"
-                for name, value in state.spec.fixtures.items()
-                if name.startswith("secret:")
-            }
+            secret_lengths = state.summary.get("secret_lengths", {})
+            secret_text = {}
+            for name in state.spec.fixtures:
+                if not name.startswith("secret:"):
+                    continue
+                resolved = self._fixture_value(state, name)
+                length = len(resolved) if resolved is not None else int(secret_lengths.get(name, 0))
+                secret_text[name.removeprefix("secret:")] = f"withheld, {length} characters"
             if secret_text:
                 model_state["secret_text"] = secret_text
             model_state["allowed_hotkeys"] = [
@@ -964,19 +996,46 @@ class Runtime:
             self._persist(state)
             unsettled = {"low_confidence": doubt.detail} if completion_probe and doubt is not None else {}
             if decision.operation is Operation.DONE:
-                # Refresh independently of the model's observation; a changed screen needs another decision.
+                # Refresh independently of the model's observation; allow one full re-decision on
+                # a changing screen, then confirm against the fresh state so dynamic clocks/spinners
+                # cannot loop DONE forever.
                 fresh = self._observe(state, completion=completion_probe)
-                if fresh.fingerprint != snapshot.fingerprint:
+                if fresh.fingerprint != snapshot.fingerprint and done_refreshes == 0:
+                    done_refreshes += 1
                     snapshot = fresh
                     continue
+                confirm_obs = (
+                    self._observation_for_policy(state, fresh)
+                    if fresh.fingerprint != snapshot.fingerprint
+                    else observation
+                )
                 confirm_state = {key: value for key, value in model_state.items() if key != "permitted_operations"}
+                if confirm_obs is not observation:
+                    confirm_state = summarize_state_for_policy(
+                        goal=state.spec.goal,
+                        current_step=None,
+                        snapshot_elements=confirm_obs["elements"],
+                        context=confirm_obs["context"],
+                        mode=state.spec.interaction_mode.value,
+                        recent_actions=[],
+                    )
+                    confirm_state["supplied_text"] = model_state.get("supplied_text", {})
+                    if "secret_text" in model_state:
+                        confirm_state["secret_text"] = model_state["secret_text"]
+                    confirm_state["allowed_hotkeys"] = model_state.get("allowed_hotkeys", [])
+                    confirm_state["focused_window"] = model_state.get("focused_window")
                 # Without the action history, this is how the check tells a new result from an old one.
                 started = set(state.summary["task_start_elements"])
-                confirm_state["new_since_task_start"] = [
+                new_items = [
                     describe_element(element)
-                    for element in observation["elements"]
+                    for element in confirm_obs["elements"]
                     if _element_signature(element) not in started
-                ][-NEW_ELEMENTS_LIMIT:]
+                ]
+                if len(new_items) > NEW_ELEMENTS_LIMIT:
+                    # Keep both front (chrome/buttons/dialogs) and tail (latest list/transcript rows).
+                    head = (NEW_ELEMENTS_LIMIT * 2) // 3
+                    new_items = [*new_items[:head], *new_items[-(NEW_ELEMENTS_LIMIT - head) :]]
+                confirm_state["new_since_task_start"] = new_items
                 try:
                     confirmed = self.policy.confirm_done(
                         goal=state.spec.goal,
@@ -1042,11 +1101,19 @@ class Runtime:
                     value_target = None
                     snapshot = self._observe(state)
                     continue
-                return self._pause(
-                    state,
-                    Reason.NEEDS_VISUAL_ASSISTANCE.value,
-                    {"detail": "task needs caller judgment or an input not supplied"},
-                )
+                truncated = snapshot.coverage.value != "complete" or bool(snapshot.truncation)
+                escalate_detail: dict[str, Any] = {
+                    "detail": (
+                        "observation was truncated or incomplete so the requested control may not have been "
+                        "observed; inspect with query or raise max_elements/max_depth"
+                        if truncated
+                        else "task needs caller judgment or an input not supplied"
+                    ),
+                    "coverage": snapshot.coverage.value,
+                }
+                if snapshot.truncation:
+                    escalate_detail["truncation"] = list(snapshot.truncation)
+                return self._pause(state, Reason.NEEDS_VISUAL_ASSISTANCE.value, escalate_detail)
             if decision.operation is Operation.WAIT:
                 value_target = None
                 inputs_without_value.clear()
@@ -1099,6 +1166,7 @@ class Runtime:
             inputs_without_value.clear()
             doubt = None
             escalated = False
+            done_refreshes = 0
 
     def _record_model_attempts(self, state: _RunState) -> None:
         if not isinstance(self.policy, JevPolicy):
@@ -1251,7 +1319,7 @@ class Runtime:
         state.no_progress = state.no_progress + 1 if snapshot.fingerprint == before else 0
         state.last_fingerprint = snapshot.fingerprint
         if state.spec.purpose is Purpose.TASK:
-            state.summary["task_observation"] = self._observation_summary(snapshot)
+            state.summary["task_observation"] = self._observation_summary(snapshot, state)
         if state.no_progress > state.spec.limits.no_progress_retries:
             return self._pause(
                 state,
@@ -1317,8 +1385,8 @@ class Runtime:
                 raise Pause(Reason.BUDGET_EXHAUSTED, self._deadline_budget(state))
             try:
                 scope = self._scope(state)
-                if completion:
-                    scope = replace(scope, max_depth=max(scope.max_depth, 24))
+                # Keep max_depth aligned with the task-start baseline: widening depth only during
+                # completion recheck floods new_since_task_start with pre-existing deep nodes.
                 epoch = self._human_epoch()
                 snapshot = self.driver.observe(scope)
                 state.observed_epoch = epoch
@@ -1468,7 +1536,10 @@ class Runtime:
                 "focused": element.focused,
                 "operations": list(element.operations) if element.window_ref in enabled_windows else [],
                 "path": [self._redact(part, secrets) for part in element.path],
-                "state": dict(element.state),
+                "state": {
+                    key: (self._redact(val, secrets) if isinstance(val, str) else val)
+                    for key, val in element.state.items()
+                },
                 "truncation": element.truncation,
             }
             if element.state.get("password"):
@@ -2209,7 +2280,9 @@ class Runtime:
                 evidence.append(self.evidence.get(evidence_id))
             except ContractError:
                 continue
-        observation = self._observation_summary(snapshot) if snapshot is not None else state.summary.get("observation")
+        observation = (
+            self._observation_summary(snapshot, state) if snapshot is not None else state.summary.get("observation")
+        )
         return RunResult(
             run_id=state.run_id,
             execution=execution,
@@ -2244,10 +2317,10 @@ class Runtime:
             return "runner error; no verdict is claimed"
         return f"{execution.value} ({reason or verdict})"
 
-    def _observation_summary(self, snapshot: Snapshot | None) -> dict[str, Any] | None:
+    def _observation_summary(self, snapshot: Snapshot | None, state: _RunState | None = None) -> dict[str, Any] | None:
         if snapshot is None:
             return None
-        return {
+        summary = {
             "snapshot_id": snapshot.snapshot_id,
             "fingerprint": snapshot.fingerprint,
             "coverage": snapshot.coverage.value,
@@ -2255,6 +2328,18 @@ class Runtime:
             "windows": [window.to_json() for window in snapshot.windows],
             **caller_view(snapshot, limit=120),
         }
+        secrets = self._secret_values(state) if state is not None else []
+
+        def redact_tree(value: Any) -> Any:
+            if isinstance(value, str):
+                return self._redact(value, secrets)
+            if isinstance(value, dict):
+                return {key: redact_tree(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [redact_tree(item) for item in value]
+            return value
+
+        return redact_tree(summary)
 
     def _budget_view(self, state: _RunState) -> dict[str, Any]:
         return {
@@ -2462,7 +2547,7 @@ class Runtime:
     def _redact(value: str | None, secrets: Sequence[str]) -> str | None:
         if value is None:
             return None
-        redacted = value
+        redacted = sanitize_url_secrets(value)
         for index, secret in enumerate(secrets):
             if secret and secret in redacted:
                 redacted = redacted.replace(secret, f"<secret:{index}>")
@@ -2497,7 +2582,7 @@ class Runtime:
             if len(spec.fixtures) > 24 or any(
                 not isinstance(name, str)
                 or not name.startswith(("text:", "secret:", "key:"))
-                or not isinstance(value, str)
+                or not (isinstance(value, str) or (name.startswith("secret:") and value is None))
                 for name, value in spec.fixtures.items()
             ):
                 raise ContractError("invalid task inputs")

@@ -142,6 +142,14 @@ def cmd_stop(args: argparse.Namespace) -> int:
         from ..ownership import emergency_clear, emergency_signal
 
         ok = emergency_clear() if args.clear else emergency_signal()
+        if not args.clear:
+            notify = BrokerClient(pipe=args.pipe, client_name="cli-stop", autostart=False, timeout_s=2.0)
+            try:
+                notify.call("stop", {"emergency": True}, timeout_s=2.0)
+            except Exception:
+                pass  # kernel event already blocks dispatch even when no broker is reachable
+            finally:
+                notify.close()
         _emit({"emergency_stop": "cleared" if args.clear else "set", "ok": ok}, pretty=args.pretty)
         return 0 if ok else 1
     params: dict[str, Any] = {"emergency": args.emergency, "clear": args.clear}

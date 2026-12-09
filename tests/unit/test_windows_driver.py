@@ -330,12 +330,18 @@ def test_vanished_subtree_and_window_leave_a_partial_snapshot(monkeypatch):
     assert any("became unavailable" in note for note in snapshot.truncation)
 
 
-@pytest.mark.parametrize("overlap", [False, True], ids=["taskbar-under-invisible-border", "real-cover"])
-def test_maximized_window_capture_ignores_invisible_resize_borders(monkeypatch, tmp_path, overlap):
-    edge, tray = 1, 2
+@pytest.mark.parametrize(
+    "case",
+    ["taskbar-under-invisible-border", "taskbar-overlap", "real-cover"],
+)
+def test_maximized_window_capture_ignores_invisible_resize_borders(monkeypatch, tmp_path, case):
+    edge, other = 1, 2
     geometry = Geometry(1, 0, 0, 2560, 1440, 96, 1.0)
     maximized = Rect(-8, -8, 2568, 1408)  # GetWindowRect of a maximized window
-    frames = {edge: Rect(0, 0, 2560, 1400), tray: Rect(0, 1390 if overlap else 1400, 2560, 1440)}
+    frames = {
+        edge: Rect(0, 0, 2560, 1400),
+        other: Rect(0, 1400 if case == "taskbar-under-invisible-border" else 1390, 2560, 1440),
+    }
     window = NS(window_ref="win:1", rect=maximized)
     captured = []
     driver = NativeWindowsDriver(evidence_dir=tmp_path)
@@ -344,7 +350,10 @@ def test_maximized_window_capture_ignores_invisible_resize_borders(monkeypatch, 
         geometry=lambda: geometry,
         capture_to=lambda _path, **kwargs: (
             captured.append(kwargs["region"])
-            or (NS(evidence=NS(evidence_id="ev:1"), source_rect=kwargs["region"]), bytes(2560 * 1400 * 4))
+            or (
+                NS(evidence=NS(evidence_id="ev:1"), source_rect=kwargs["region"]),
+                bytes(kwargs["region"].width * kwargs["region"].height * 4),
+            )
         ),
     )
     monkeypatch.setattr(driver, "snapshot", lambda *_: NS(elements=[], geometry=geometry, windows=[window]))
@@ -353,20 +362,24 @@ def test_maximized_window_capture_ignores_invisible_resize_borders(monkeypatch, 
     monkeypatch.setattr(driver, "window_handle", lambda _ref: edge)
     monkeypatch.setattr(win32, "root_window", lambda hwnd: hwnd)
     monkeypatch.setattr(win32, "foreground_window", lambda: edge)
-    monkeypatch.setattr(win32, "window_rect", lambda hwnd: maximized if hwnd == edge else frames[tray])
+    monkeypatch.setattr(win32, "window_rect", lambda hwnd: maximized if hwnd == edge else frames[other])
     monkeypatch.setattr(win32, "frame_rect", frames.__getitem__, raising=False)
-    monkeypatch.setattr(win32, "enum_top_level_windows", lambda: [tray, edge])  # the taskbar is topmost
-    monkeypatch.setattr(win32, "window_class", lambda hwnd: "Shell_TrayWnd" if hwnd == tray else "Edge")
+    monkeypatch.setattr(win32, "enum_top_level_windows", lambda: [other, edge])
+    other_class = "OtherAppWindow" if case == "real-cover" else "Shell_TrayWnd"
+    monkeypatch.setattr(win32, "window_class", lambda hwnd: other_class if hwnd == other else "Edge")
     monkeypatch.setattr(win32, "is_cloaked", lambda _hwnd: False)
     monkeypatch.setattr(win32.user32, "IsWindowVisible", lambda _hwnd: True)
     scope = NS(app_ref="app:1")
-    if overlap:
+    if case == "real-cover":
         with pytest.raises(DriverError, match="covers the approved capture region") as refused:
             driver.capture(scope=scope, snapshot_id="snap:1", run_id="run:1")
         assert "hwnd=2" in str(refused.value)
-        assert "class=Shell_TrayWnd" in str(refused.value)
-        assert f"rect={frames[tray].to_json()}" in str(refused.value)
-        assert f"intersection={frames[tray].intersect(frames[edge]).to_json()}" in str(refused.value)
+        assert "class=OtherAppWindow" in str(refused.value)
+        assert f"rect={frames[other].to_json()}" in str(refused.value)
+        assert f"intersection={frames[other].intersect(frames[edge]).to_json()}" in str(refused.value)
+    elif case == "taskbar-overlap":
+        driver.capture(scope=scope, snapshot_id="snap:1", run_id="run:1")
+        assert captured == [Rect(0, 0, 2560, 1390)]
     else:
         driver.capture(scope=scope, snapshot_id="snap:1", run_id="run:1")
         assert captured == [frames[edge]]

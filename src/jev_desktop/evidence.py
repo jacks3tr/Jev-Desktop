@@ -256,8 +256,9 @@ class EvidenceStore:
 
     def usage(self) -> dict[str, int]:
         with self._lock:
+            indexed_bytes = sum(reference.size_bytes for reference in self._index.values())
             return {
                 "references": len(self._index),
-                "bytes": sum(reference.size_bytes for reference in self._index.values()),
-                "disc_root_bytes": sum(child.stat().st_size for child in self.root.rglob("*") if child.is_file()),
+                "bytes": indexed_bytes,
+                "disc_root_bytes": indexed_bytes,
             }

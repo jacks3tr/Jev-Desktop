@@ -80,29 +80,45 @@ for _digit in "0123456789":
     VK_BY_NAME[_digit] = ord(_digit)
 
 SUPPORTED_CHORDS = {
-    "ctrl+s",
+    "ctrl+0",
     "ctrl+a",
     "ctrl+c",
-    "ctrl+v",
-    "ctrl+x",
-    "ctrl+z",
-    "ctrl+n",
-    "ctrl+o",
+    "ctrl+enter",
     "ctrl+f",
+    "ctrl+f4",
     "ctrl+k",
     "ctrl+l",
-    "ctrl+shift+s",
+    "ctrl+n",
+    "ctrl+o",
     "ctrl+p",
+    "ctrl+r",
+    "ctrl+s",
+    "ctrl+shift+c",
+    "ctrl+shift+i",
+    "ctrl+shift+r",
+    "ctrl+shift+s",
+    "ctrl+shift+t",
+    "ctrl+shift+tab",
+    "ctrl+shift+v",
+    "ctrl+shift+z",
+    "ctrl+t",
+    "ctrl+tab",
+    "ctrl+v",
     "ctrl+w",
+    "ctrl+x",
+    "ctrl+y",
+    "ctrl+z",
     "alt+f4",
     "alt+tab",
-    "shift+tab",
+    "shift+enter",
     "shift+f10",
+    "shift+tab",
     "enter",
     "esc",
     "tab",
     "space",
     "f5",
+    "f12",
     "up",
     "down",
     "left",
@@ -115,17 +131,24 @@ SUPPORTED_CHORDS = {
     "backspace",
 }
 
+_KEY_ALIASES = {"control": "ctrl", "return": "enter", "escape": "esc"}
+_MODIFIER_ORDER = {"ctrl": 0, "alt": 1, "shift": 2, "win": 3}
+
 
 def parse_chord(parts: tuple[str, ...] | list[str]) -> list[int]:
     if not parts:
         raise DriverError("hotkey requires at least one key")
-    names = [str(part).strip().lower() for part in parts]
-    chord = " ".join(names)
-    single = "+".join(names)
-    if single not in SUPPORTED_CHORDS and chord not in SUPPORTED_CHORDS:
+    names = [_KEY_ALIASES.get(str(part).strip().lower(), str(part).strip().lower()) for part in parts]
+    modifiers = [name for name in names[:-1] if name in _MODIFIER_ORDER]
+    if len(modifiers) == len(names) - 1 and len(set(modifiers)) == len(modifiers):
+        canonical = [*sorted(modifiers, key=_MODIFIER_ORDER.__getitem__), names[-1]]
+    else:
+        canonical = names
+    single = "+".join(canonical)
+    if single not in SUPPORTED_CHORDS:
         raise Pause(Reason.UNSUPPORTED_CONTROL, {"hotkey": single, "supported": sorted(SUPPORTED_CHORDS)})
     codes: list[int] = []
-    for name in names:
+    for name in canonical:
         code = VK_BY_NAME.get(name)
         if code is None:
             raise Pause(Reason.UNSUPPORTED_CONTROL, {"hotkey": name})
@@ -212,6 +235,110 @@ def _geometry_ok(cached: Rect, live: Rect, tolerance: int = 4) -> bool:
         and abs(live.right - cached.right) <= tolerance
         and abs(live.bottom - cached.bottom) <= tolerance
     )
+
+
+def _settle_geometry(
+    worker: uia.UiaWorker,
+    handle: uia.ElementHandle,
+    state: LiveState,
+    guard: Any,
+    deadline_s: float,
+) -> LiveState:
+    """Wait briefly when an element is resizing in place (e.g. a composer settling after mount).
+
+    Only accepts a settled rect that still overlaps the observed rect and stabilizes across two
+    consecutive reads; a control that moved away or vanished still fails STALE_OBSERVATION.
+    """
+    if _geometry_ok(handle.rect, state.rect):
+        return state
+    if not state.enabled or state.offscreen or state.rect.is_empty or handle.rect.intersect(state.rect).is_empty:
+        raise Pause(
+            Reason.STALE_OBSERVATION,
+            {"element": handle.element_id, "cached": handle.rect.to_json(), "live": state.rect.to_json()},
+        )
+    settle_deadline = time.monotonic() + min(0.3, max(0.0, deadline_s))
+    previous = state
+    while time.monotonic() < settle_deadline:
+        guard()
+        time.sleep(0.04)
+        current = live_state(worker, handle)
+        if not current.enabled or current.offscreen or current.rect.is_empty:
+            previous = current
+            break
+        if handle.rect.intersect(current.rect).is_empty:
+            previous = current
+            break
+        if _geometry_ok(previous.rect, current.rect):
+            return current
+        previous = current
+    raise Pause(
+        Reason.STALE_OBSERVATION,
+        {"element": handle.element_id, "cached": handle.rect.to_json(), "live": previous.rect.to_json()},
+    )
+
+
+def _describe_hit(worker: uia.UiaWorker, x: int, y: int) -> dict[str, Any] | None:
+    """Best-effort description of the control actually hit at (x, y) for occlusion diagnostics."""
+    if worker is None or not hasattr(worker, "submit"):
+        return None
+
+    def _read(_worker: uia.UiaWorker) -> dict[str, Any] | None:
+        element_at_point = getattr(worker, "element_at_point", None)
+        if element_at_point is None:
+            return None
+        hit = element_at_point(x, y)
+        if hit is None:
+            return None
+        info: dict[str, Any] = {}
+        try:
+            role = uia._control_type(hit)
+            if role and role != "unknown":
+                info["role"] = role
+        except Exception:
+            pass
+        try:
+            name = hit.GetCurrentPropertyValue(uia.PROP_NAME)
+            if isinstance(name, str) and name:
+                info["name"] = uia.sanitize_url_secrets(name)[:120]
+        except Exception:
+            pass
+        try:
+            cls = hit.GetCurrentPropertyValue(uia.PROP_CLASSNAME)
+            if isinstance(cls, str) and cls:
+                info["class"] = cls[:120]
+        except Exception:
+            pass
+        try:
+            rect = uia._rect_of(hit.GetCurrentPropertyValue(uia.PROP_BOUNDS))
+            if not rect.is_empty:
+                info["rect"] = rect.to_json()
+        except Exception:
+            pass
+        return info or None
+
+    try:
+        return worker.submit(_read, timeout=3.0)
+    except Exception:
+        return None
+
+
+def _scroll_points(rect: Rect, screen: Rect) -> list[tuple[int, int]]:
+    """Center plus interior quadrant points so a sticky header/overlay at center does not block SCROLL."""
+    cx, cy = rect.center()
+    candidates = [
+        (cx, cy),
+        (rect.left + max(1, rect.width // 4), rect.top + max(1, rect.height // 4)),
+        (rect.left + max(1, (rect.width * 3) // 4), rect.top + max(1, rect.height // 4)),
+        (rect.left + max(1, rect.width // 4), rect.top + max(1, (rect.height * 3) // 4)),
+        (rect.left + max(1, (rect.width * 3) // 4), rect.top + max(1, (rect.height * 3) // 4)),
+    ]
+    seen: set[tuple[int, int]] = set()
+    points: list[tuple[int, int]] = []
+    for px, py in candidates:
+        if (px, py) not in seen and rect.contains(px, py) and screen.contains(px, py):
+            seen.add((px, py))
+            points.append((px, py))
+    return points
 
 
 CAPTION_HIT_CODES = {8, 9, 20}  # HTMINBUTTON, HTMAXBUTTON, HTCLOSE
@@ -464,10 +591,18 @@ def execute(
 
     state = live_state(worker, handle)
     if not _geometry_ok(handle.rect, state.rect):
-        raise Pause(
-            Reason.STALE_OBSERVATION,
-            {"element": handle.element_id, "cached": handle.rect.to_json(), "live": state.rect.to_json()},
-        )
+        if request.mode is InputMode.USER_PATH and request.operation in {
+            Operation.TYPE_TEXT,
+            Operation.CLICK,
+            Operation.TOGGLE,
+            Operation.SCROLL,
+        }:
+            state = _settle_geometry(worker, handle, state, guard, getattr(request, "deadline_s", 1.0))
+        else:
+            raise Pause(
+                Reason.STALE_OBSERVATION,
+                {"element": handle.element_id, "cached": handle.rect.to_json(), "live": state.rect.to_json()},
+            )
 
     if request.mode is InputMode.SEMANTIC:
         if not state.enabled or state.offscreen or not state.window_enabled:
@@ -494,11 +629,31 @@ def execute(
         )
 
     x, y = require_user_path_ready(handle, state)
-    if not _hit_ok(worker, handle, x, y):
-        raise Pause(
-            Reason.STALE_OBSERVATION,
-            {"reason": "the point under the target is covered by a different control", "point": [x, y]},
+    if request.operation is Operation.SCROLL:
+        screen = win32.virtual_screen()
+        hit_point = next(
+            (pt for pt in _scroll_points(state.rect, screen) if _hit_ok(worker, handle, pt[0], pt[1])),
+            None,
         )
+        if hit_point is None:
+            detail: dict[str, Any] = {
+                "reason": "the point under the target is covered by a different control",
+                "point": [x, y],
+            }
+            covered_by = _describe_hit(worker, x, y)
+            if covered_by:
+                detail["covered_by"] = covered_by
+            raise Pause(Reason.STALE_OBSERVATION, detail)
+        x, y = hit_point
+    elif not _hit_ok(worker, handle, x, y):
+        detail = {
+            "reason": "the point under the target is covered by a different control",
+            "point": [x, y],
+        }
+        covered_by = _describe_hit(worker, x, y)
+        if covered_by:
+            detail["covered_by"] = covered_by
+        raise Pause(Reason.STALE_OBSERVATION, detail)
 
     if request.operation in {Operation.CLICK, Operation.TOGGLE}:
         guard()
@@ -585,8 +740,7 @@ def execute(
                     "click was dispatched but the control did not take focus; no text was typed",
                     mechanism=DispatchMechanism.SEND_INPUT_MOUSE,
                 )
-            ready = _typing_state(worker, handle)
-            if not ready.focused or ready.root != ready.foreground_root:
+            if focus.root != focus.foreground_root:
                 raise UncertainEffect(
                     "focus changed after the click; no text was typed",
                     mechanism=DispatchMechanism.SEND_INPUT_MOUSE,
@@ -615,6 +769,8 @@ def execute(
         # Multi-line Win32 edits read back CRLF for every typed "\n".
         expected = _newlines(request.text)
         approved_window = registry.windows.get(handle.window_ref) if registry is not None else None
+        mono_deadline = time.monotonic() + max(0.0, request.deadline_s - max(0.0, time.time() - started))
+        poll_s = 0.01
         try:
             observed = _typing_value(worker, handle, approved_window)
             if observed is None and request.replace_existing:
@@ -623,13 +779,14 @@ def execute(
                     mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD,
                 )
             while request.replace_existing and observed is not None and _newlines(observed) != expected:
-                if time.time() - started >= request.deadline_s:
+                if time.monotonic() >= mono_deadline:
                     raise UncertainEffect(
                         "text was dispatched but the field has not confirmed it; inspect before retrying",
                         mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD,
                     )
                 guard()
-                time.sleep(0.01)
+                time.sleep(poll_s)
+                poll_s = min(0.04, poll_s * 1.5)
                 observed = _typing_value(worker, handle, approved_window)
                 if observed is None:
                     raise UncertainEffect(

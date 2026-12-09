@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
 from enum import Enum, StrEnum
 from typing import Any, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 SCHEMA_VERSION = "1"
 
@@ -264,6 +265,95 @@ def digest(value: Any) -> str:
 def keyed_fingerprint(secret: bytes, value: str) -> str:
     """Keyed, non-reversible fingerprint for fixture/secret values in journals."""
     return hashlib.blake2s(value.encode("utf-8"), key=secret[:32], digest_size=16).hexdigest()
+
+
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s\"'<>]+")
+_SENSITIVE_URL_KEY_RE = re.compile(
+    r"(?:^|[_.-])(password|passwd|pass|pwd|passcode|secret|token|auth|authorization|"
+    r"api[_-]?key|apikey|key|session(?:[_-]?id)?|sid|cookie|cred(?:ential)?|signature|sig|"
+    r"bearer|jwt|otp|totp|pin|code|private[_-]?key|client[_-]?secret|"
+    r"x-amz-signature|x-amz-security-token|x-amz-credential)(?:$|[_.-])",
+    re.IGNORECASE,
+)
+_SCHEMELESS_URL_PARAM_RE = re.compile(
+    r"([?&#;])([A-Za-z0-9_.-]+)=([^&#;\s\"'<>]*)",
+)
+
+
+def _is_sensitive_url_key(key: str) -> bool:
+    return bool(_SENSITIVE_URL_KEY_RE.search(key))
+
+
+def _sanitize_param_segment(segment: str) -> str:
+    if "=" not in segment:
+        return segment
+    parts = re.split(r"([&;])", segment)
+    changed = False
+    for index in range(0, len(parts), 2):
+        pair = parts[index]
+        if "=" not in pair:
+            continue
+        key, value = pair.split("=", 1)
+        if value and _is_sensitive_url_key(key):
+            parts[index] = f"{key}=<redacted>"
+            changed = True
+    return "".join(parts) if changed else segment
+
+
+def _sanitize_fragment(fragment: str) -> str:
+    if "=" not in fragment:
+        return fragment
+    if "?" in fragment:
+        prefix, query = fragment.split("?", 1)
+        return f"{_sanitize_param_segment(prefix)}?{_sanitize_param_segment(query)}"
+    return _sanitize_param_segment(fragment)
+
+
+def _sanitize_one_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    stripped = raw.rstrip(".,;:!?)]}")
+    suffix = raw[len(stripped) :]
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return raw
+    netloc = parsed.netloc
+    changed = False
+    if "@" in netloc:
+        userinfo, host = netloc.rsplit("@", 1)
+        if ":" in userinfo or len(userinfo) >= 16:
+            netloc = f"<redacted>@{host}"
+            changed = True
+    query = _sanitize_param_segment(parsed.query)
+    if query != parsed.query:
+        changed = True
+    fragment = _sanitize_fragment(parsed.fragment)
+    if fragment != parsed.fragment:
+        changed = True
+    if not changed:
+        return raw
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment)) + suffix
+
+
+def sanitize_url_secrets(text: str) -> str:
+    """Redact credentials embedded in URL userinfo, query parameters, or fragments.
+
+    Protects iframe/document URLs (such as noVNC `#password=...`) and address bars from
+    exposing secrets in observations, journals, or outbound TypeSafe API requests.
+    """
+    if not text or ("://" not in text and "=" not in text):
+        return text
+    cleaned = _URL_RE.sub(_sanitize_one_url, text) if "://" in text else text
+    if "=" in cleaned and ("?" in cleaned or "#" in cleaned):
+
+        def _replace_param(match: re.Match[str]) -> str:
+            sep, key, value = match.group(1), match.group(2), match.group(3)
+            if value and value != "<redacted>" and _is_sensitive_url_key(key):
+                return f"{sep}{key}=<redacted>"
+            return match.group(0)
+
+        cleaned = _SCHEMELESS_URL_PARAM_RE.sub(_replace_param, cleaned)
+    return cleaned
 
 
 def now() -> float:
@@ -876,8 +966,12 @@ class ScreenshotPoint:
     @classmethod
     def from_json(cls, data: Any) -> ScreenshotPoint:
         data = _require_mapping(data, "point")
+        try:
+            evidence_id = validate_id("ev", data.get("evidence_id"))
+        except ContractError as exc:
+            raise ContractError(f"point.evidence_id: {exc}") from exc
         return cls(
-            validate_id("ev", data.get("evidence_id")),
+            evidence_id,
             _require_int(data.get("x"), "point.x", minimum=0),
             _require_int(data.get("y"), "point.y", minimum=0),
             Rect.from_json(data.get("source_rect"), "point.source_rect"),

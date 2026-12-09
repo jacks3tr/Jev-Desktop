@@ -548,7 +548,8 @@ def type_unicode(text: str) -> int:
         for code in units:
             events.append(_key_input(0, KEYEVENTF_UNICODE, code))
             events.append(_key_input(0, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, code))
-    return sum(_send(events[index : index + 64]) for index in range(0, len(events), 64))
+    # 256 events = 128 keyup records (~5120 bytes <= 8192 cleanup buffer), cutting guard IPC 4x.
+    return sum(_send(events[index : index + 256]) for index in range(0, len(events), 256))
 
 
 _EXTENDED_VKS = {
@@ -740,11 +741,12 @@ def dpi_for_window(hwnd: int) -> int:
 
 
 def monitor_work_area(hwnd: int) -> Rect:
+    """Usable monitor work area (excluding docked taskbars and appbars)."""
     monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
     info = MONITORINFO()
     info.cbSize = ctypes.sizeof(MONITORINFO)
     if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
-        return Rect(info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right, info.rcMonitor.bottom)
+        return Rect(info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom)
     return virtual_screen()
 
 

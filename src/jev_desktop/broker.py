@@ -45,6 +45,7 @@ from .contracts import (
     keyed_fingerprint,
     native_deadline,
     new_id,
+    sanitize_url_secrets,
 )
 from .drivers.windows import WindowsDriver
 from .evidence import EvidenceStore, RetentionPolicy
@@ -217,14 +218,21 @@ class Broker:
         self._recovered = self.journal.recover_unfinished()  # never auto-replay unknown effects
         if self._recovered:
             self.journal.append_trace(None, "recovered_uncertain_actions", {"actions": self._recovered})
+        self._ensure_policy()
+
+    def _ensure_policy(self) -> JevPolicy | None:
+        if self.policy is not None:
+            return self.policy
         key = os.environ.get(self.config.policy.api_key_env)
-        if key:
-            transport: Transport = HttpTransport()
-            record_dir = os.environ.get("JEV_DESKTOP_RECORD")
-            if record_dir:
-                transport = RecordingTransport(transport, Path(record_dir))
-            self.policy = JevPolicy(transport=transport, config=self.config.policy, api_key=key)
-            self.runtime.policy = self.policy
+        if not key:
+            return None
+        transport: Transport = HttpTransport()
+        record_dir = os.environ.get("JEV_DESKTOP_RECORD")
+        if record_dir:
+            transport = RecordingTransport(transport, Path(record_dir))
+        self.policy = JevPolicy(transport=transport, config=self.config.policy, api_key=key)
+        self.runtime.policy = self.policy
+        return self.policy
 
     def close(self) -> None:
         # Order matters: no handler may still be writing when the journal closes.
@@ -559,7 +567,11 @@ class Broker:
         spec = RunSpec.from_json(payload)
         if spec.limits.to_json() != spec.limits.clamped().to_json():
             raise ContractError("requested limits exceed local policy")
-        if self.policy is None and (spec.steps or spec.purpose is Purpose.TASK) and not params.get("start_only"):
+        if (
+            self._ensure_policy() is None
+            and (spec.steps or spec.purpose is Purpose.TASK)
+            and not params.get("start_only")
+        ):
             raise PolicyError(
                 f"no decision policy is configured: set {self.config.policy.api_key_env} for the broker "
                 "process, or drive the run with desktop_act"
@@ -678,7 +690,8 @@ class Broker:
             raise ContractError("HOTKEY requires a chord")
         lease = self.ownership.acquire(session.session_id, action_run_id)
         self._standalone_run = action_run_id
-        deadline = time.monotonic() + 45.0
+        action_budget = max(45.0, min(120.0, native_deadline(request.operation, request.text) + 5.0))
+        deadline = time.monotonic() + action_budget
         epoch = self.runtime._human_epoch()
 
         def guard() -> None:
@@ -699,19 +712,48 @@ class Broker:
             if target_description:
                 if request.element_id or request.point:
                     raise ContractError("supply target_description or an explicit target, not both")
-                if self.policy is None:
+                policy = self._ensure_policy()
+                if policy is None:
                     raise PolicyError("target_description requires a TypeSafe API key")
                 if not isinstance(target_description, str) or len(target_description) > 4000:
                     raise ContractError("target_description must be text of at most 4000 characters")
-                policy_observation = {
-                    "elements": [
-                        element.to_json() for element in snapshot.elements if element.window_ref == request.window_ref
-                    ]
-                }
+                policy_elements = []
+                for element in snapshot.elements:
+                    if element.window_ref != request.window_ref:
+                        continue
+                    is_password = bool(element.state.get("password"))
+                    policy_elements.append(
+                        {
+                            "index": element.index,
+                            "element_id": element.element_id,
+                            "window_ref": element.window_ref,
+                            "role": element.role,
+                            "name": sanitize_url_secrets(element.name),
+                            "value": "(withheld)"
+                            if is_password
+                            else (sanitize_url_secrets(element.value) if element.value is not None else None),
+                            "text": None
+                            if is_password
+                            else (sanitize_url_secrets(element.text) if element.text is not None else None),
+                            "enabled": element.enabled,
+                            "visible": element.visible,
+                            "editable": element.editable,
+                            "focused": element.focused,
+                            "operations": list(element.operations),
+                            "path": [sanitize_url_secrets(part) for part in element.path],
+                            "state": {
+                                key: (sanitize_url_secrets(val) if isinstance(val, str) else val)
+                                for key, val in element.state.items()
+                                if key not in {"control_id", "selection_container_id", "selection_container_control_id"}
+                            },
+                            "truncation": element.truncation,
+                        }
+                    )
+                policy_observation = {"elements": policy_elements}
                 contexts = build_contexts(observation=policy_observation, operations=[request.operation])
                 if not contexts:
                     raise ContractError("no compatible observed controls; use an explicit window for focus or hotkeys")
-                decision = self.policy.decide(
+                decision = policy.decide(
                     goal=target_description,
                     state=policy_observation,
                     contexts=contexts,
@@ -804,6 +846,9 @@ class Broker:
         return self._evidence_payload(reference, include_base64=bool(params.get("inline_image", True)))
 
     def _m_shutdown(self, session, params) -> dict[str, Any]:
+        lease = self.ownership.active_lease()
+        if lease is not None and lease.session_id != session.session_id:
+            raise AuthorizationError("cannot shut down the broker while another session holds the desktop lease")
         self.journal.append_trace(None, "shutdown_requested", {"session": session.session_id})
         if self._server is not None:
             # This runs on a connection thread: signal only. serve_forever's caller joins and closes.
@@ -890,8 +935,17 @@ class Broker:
         return payload
 
 
+TASK_SUMMARY_FIELD_LIMIT = 400
+
+
+def _compact_task_text(value: Any, limit: int = TASK_SUMMARY_FIELD_LIMIT) -> tuple[Any, bool]:
+    if not isinstance(value, str) or len(value) <= limit:
+        return value, False
+    return value[: limit - 1] + "…", True
+
+
 def task_result_view(observation: Any) -> dict[str, Any] | None:
-    """Project a task's final observation into a non-actionable result summary."""
+    """Project a task's final observation into a compact, non-actionable result summary."""
     if not isinstance(observation, Mapping):
         return None
     result = dict(observation)
@@ -908,13 +962,22 @@ def task_result_view(observation: Any) -> dict[str, Any] | None:
     for element in elements:
         if not isinstance(element, Mapping):
             continue
-        item = {
-            key: element.get(key)
-            for key in ("element_id", "window_ref", "index", "role", "name", "path")
-            if element.get(key) is not None
-        }
+        item: dict[str, Any] = {}
+        clipped = False
+        for key in ("element_id", "window_ref", "index", "role", "name", "path"):
+            raw = element.get(key)
+            if raw is None:
+                continue
+            if key == "name":
+                raw, was_clipped = _compact_task_text(raw)
+                clipped = clipped or was_clipped
+            elif key == "path" and isinstance(raw, list):
+                raw = [_compact_task_text(step, 120)[0] for step in raw]
+            item[key] = raw
         if element.get("value") is not None:
-            item["value"] = element["value"]
+            val, was_clipped = _compact_task_text(element["value"])
+            clipped = clipped or was_clipped
+            item["value"] = val
         operations = element.get("operations")
         if operations:
             item["operations"] = operations
@@ -924,16 +987,34 @@ def task_result_view(observation: Any) -> dict[str, Any] | None:
                 item[key] = value
         text = element.get("text")
         if text and text not in {element.get("name"), element.get("value")}:
-            item["text"] = text
+            compact_text, was_clipped = _compact_task_text(text)
+            if compact_text not in {item.get("name"), item.get("value")}:
+                clipped = clipped or was_clipped
+                item["text"] = compact_text
         state = element.get("state")
         if isinstance(state, Mapping):
             semantic_state = {key: value for key, value in state.items() if key not in internal_state_keys}
             if semantic_state:
                 item["state"] = semantic_state
-        if element.get("truncation"):
-            item["truncation"] = element["truncation"]
+        if element.get("truncation") or clipped:
+            item["truncation"] = element.get("truncation") or "length"
         projected.append(item)
     result["elements"] = projected
+    context = result.get("context")
+    if isinstance(context, Mapping) and isinstance(context.get("texts"), list):
+        compact_context = dict(context)
+        compact_texts = []
+        for entry in context["texts"]:
+            if not isinstance(entry, Mapping):
+                continue
+            compact_entry = dict(entry)
+            if "name" in compact_entry:
+                compact_entry["name"] = _compact_task_text(compact_entry["name"], 200)[0]
+            if "text" in compact_entry:
+                compact_entry["text"] = _compact_task_text(compact_entry["text"], TASK_SUMMARY_FIELD_LIMIT)[0]
+            compact_texts.append(compact_entry)
+        compact_context["texts"] = compact_texts
+        result["context"] = compact_context
     return result
 
 

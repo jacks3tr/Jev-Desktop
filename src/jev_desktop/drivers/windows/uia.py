@@ -40,6 +40,7 @@ from ...contracts import (
     canonical_json,
     new_id,
     now,
+    sanitize_url_secrets,
 )
 from . import win32
 
@@ -122,25 +123,15 @@ CACHE_PROPERTIES = [
     PROP_CLASSNAME,
     PROP_NATIVE_HANDLE,
     PROP_RUNTIME_ID,
-    PROP_FRAMEWORK,
     PROP_PROCESS_ID,
     PROP_HELP_TEXT,
     PROP_ITEM_STATUS,
-    PROP_IS_MODAL,
     *AVAILABILITY.values(),
 ]
 
-CACHE_PATTERNS = [
-    pattern_id("UIA_InvokePatternId", 10000),
-    pattern_id("UIA_ValuePatternId", 10002),
-    pattern_id("UIA_TogglePatternId", 10015),
-    pattern_id("UIA_SelectionItemPatternId", 10010),
-    pattern_id("UIA_SelectionPatternId", 10001),
-    pattern_id("UIA_ScrollPatternId", 10004),
-    pattern_id("UIA_ExpandCollapsePatternId", 10005),
-    pattern_id("UIA_TextPatternId", 10014),
-    pattern_id("UIA_WindowPatternId", 10009),
-]
+# Patterns are fetched live only for the single dispatched target in input.py; caching
+# COM pattern interfaces on every walked node adds cross-process marshaling for zero reads.
+CACHE_PATTERNS: list[int] = []
 
 CONTROL_TYPES: dict[int, str] = {
     50000: "button",
@@ -390,6 +381,13 @@ class UiaWorker:
         return self._automation is not None
 
     def element_from_handle(self, hwnd: int) -> Any:
+        if self._cache is not None:
+            build = getattr(self.automation, "ElementFromHandleBuildCache", None)
+            if build is not None:
+                try:
+                    return build(hwnd, self._cache)
+                except Exception:
+                    pass
         return self.automation.ElementFromHandle(hwnd)
 
     def element_at_point(self, x: int, y: int) -> Any | None:
@@ -499,10 +497,10 @@ def _state_of(element: Any, available: Mapping[str, bool] | None = None) -> dict
             state["readonly"] = readonly
     status = _cached(element, PROP_ITEM_STATUS)
     if isinstance(status, str) and status:
-        state["item_status"] = status[:400]
+        state["item_status"] = sanitize_url_secrets(status)[:400]
     help_text = _cached(element, PROP_HELP_TEXT)
     if isinstance(help_text, str) and help_text:
-        state["help"] = help_text[:400]
+        state["help"] = sanitize_url_secrets(help_text)[:400]
     return state
 
 
@@ -512,9 +510,9 @@ def _value_of(element: Any, password: bool) -> str | None:
         return None
     value = _cached(element, PROP_VALUE)
     if isinstance(value, str) and value:
-        return value
+        return sanitize_url_secrets(value)
     legacy = _cached(element, PROP_LEGACY_VALUE)
-    return legacy if isinstance(legacy, str) and legacy else None
+    return sanitize_url_secrets(legacy) if isinstance(legacy, str) and legacy else None
 
 
 def _operations_for(role: str, available: Mapping[str, bool], editable: bool) -> tuple[str, ...]:
@@ -545,6 +543,19 @@ def _operations_for(role: str, available: Mapping[str, bool], editable: bool) ->
     return tuple(unique)
 
 
+def _raw_parent(worker: UiaWorker, element: Any) -> Any:
+    walker = worker.automation.RawViewWalker
+    cache = getattr(worker, "_cache", None)
+    if cache is not None:
+        build = getattr(walker, "GetParentElementBuildCache", None)
+        if build is not None:
+            try:
+                return build(element, cache)
+            except Exception:
+                pass
+    return walker.GetParentElement(element)
+
+
 def _raw_scroll_ancestor(
     worker: UiaWorker,
     element: Any,
@@ -562,7 +573,7 @@ def _raw_scroll_ancestor(
     visited: list[tuple[int, ...]] = []
     for _ in range(32):
         try:
-            current = worker.automation.RawViewWalker.GetParentElement(current)
+            current = _raw_parent(worker, current)
         except Exception:
             return None
         if not current:
@@ -622,7 +633,7 @@ def _selection_container_id(
             if handle is not None and handle.role == "combobox" and Operation.SELECT.value in handle.operations:
                 return handle.element_id
             try:
-                current = worker.automation.RawViewWalker.GetParentElement(current)
+                current = _raw_parent(worker, current)
             except Exception:
                 break
     return None
@@ -682,7 +693,7 @@ def discover_windows(
                 WindowInfo(
                     window_ref=ref,
                     app_ref=app_ref,
-                    title=win32.window_title(hwnd),
+                    title=sanitize_url_secrets(win32.window_title(hwnd)),
                     class_name=win32.window_class(hwnd),
                     process_id=pid,
                     modal=bool(owner and not win32.user32.IsWindowEnabled(owner)),
@@ -780,7 +791,7 @@ def observe(
                 WindowInfo(
                     window_ref=window_ref,
                     app_ref=app_ref,
-                    title=win32.window_title(hwnd),
+                    title=sanitize_url_secrets(win32.window_title(hwnd)),
                     class_name=win32.window_class(hwnd),
                     process_id=win32.window_process_id(hwnd),
                     modal=bool(owner_hwnd and not win32.user32.IsWindowEnabled(owner_hwnd)),
@@ -971,6 +982,17 @@ def observe(
     return worker.submit(build_and_release)
 
 
+def _clip_text(value: str, limit: int, query: str = "") -> str:
+    if not limit or len(value) <= limit:
+        return value
+    if query:
+        pos = value.casefold().find(query.casefold())
+        if pos >= 0 and pos + len(query) > limit:
+            start = max(0, min(pos - limit // 4, len(value) - limit))
+            return value[start : start + limit]
+    return value[:limit]
+
+
 def _walk(
     worker: UiaWorker,
     element: Any,
@@ -1063,7 +1085,8 @@ def _walk(
         ):
             continue
         name_value = _cached(element, PROP_NAME)
-        name = name_value if isinstance(name_value, str) else ""
+        raw_name = sanitize_url_secrets(name_value) if isinstance(name_value, str) else ""
+        name = _clip_text(raw_name, text_limit, query)
         offscreen = _bool(_cached(element, PROP_OFFSCREEN), False)
         rect = _rect_of(_cached(element, PROP_BOUNDS))
         if (
@@ -1097,9 +1120,17 @@ def _walk(
             else:
                 stack.append(children)
         else:
-            truncation.append(f"depth cap reached ({max_depth})")
+            depth_note = f"depth cap reached ({max_depth})"
+            if depth_note not in truncation:
+                try:
+                    has_child = next(iter(worker.children(element)), None) is not None
+                except DriverError:
+                    has_child = True
+                if has_child:
+                    truncation.append(depth_note)
         password = _bool(_cached(element, PROP_PASSWORD))
-        value = _value_of(element, password)
+        raw_value = _value_of(element, password)
+        value = _clip_text(raw_value, text_limit, query) if raw_value is not None else None
         enabled = _bool(_cached(element, PROP_ENABLED), True)
         focusable = _bool(_cached(element, PROP_FOCUSABLE))
         focused = _bool(_cached(element, PROP_FOCUSED))
@@ -1126,7 +1157,7 @@ def _walk(
                     scroll_id = new_id("el")
                     scroll_role = _control_type(scroll_ancestor)
                     scroll_name_value = _cached(scroll_ancestor, PROP_NAME)
-                    scroll_name = scroll_name_value if isinstance(scroll_name_value, str) else ""
+                    scroll_name = sanitize_url_secrets(scroll_name_value) if isinstance(scroll_name_value, str) else ""
                     scroll_enabled = _bool(_cached(scroll_ancestor, PROP_ENABLED), True)
                     scroll_info = ElementInfo(
                         element_id=scroll_id,
@@ -1194,10 +1225,15 @@ def _walk(
         )
         text: str | None = None
         raw = ""
-        if role in TEXT_ROLES or value:
-            raw = value or name
-            text = raw[:text_limit] if text_limit else raw[:0]
-        element_text = (text or None) if (role in TEXT_ROLES or value) else None
+        if role in TEXT_ROLES or raw_value:
+            raw = raw_value or raw_name
+            text = _clip_text(raw, text_limit, query) if text_limit else raw[:0]
+        element_text = (text or None) if (role in TEXT_ROLES or raw_value) else None
+        was_truncated = (
+            (text_limit > 0 and len(raw_name) > text_limit)
+            or (raw_value is not None and text_limit > 0 and len(raw_value) > text_limit)
+            or (element_text is not None and text is not None and len(raw) > len(text))
+        )
         info = ElementInfo(
             element_id=element_id,
             window_ref=window_ref,
@@ -1215,11 +1251,16 @@ def _walk(
             path=element_path,
             state={**state, "password": password},
             text=None if password else element_text,
-            truncation=None if element_text is None or text is None or len(text) < text_limit else "length",
+            truncation="length" if was_truncated else None,
         )
-        if query and not info.matches(query):
-            continue
-        if text is not None and len(raw) > len(text):
+        if query:
+            lowered = query.casefold()
+            if not any(
+                lowered in part.casefold()
+                for part in (raw_name, ("" if password else (raw_value or "")), element_text or "", *element_path)
+            ):
+                continue
+        if was_truncated:
             truncation.append(f"text truncated for {role}")
         registry.elements[element_id] = ElementHandle(
             element_id=element_id,

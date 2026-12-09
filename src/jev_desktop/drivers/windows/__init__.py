@@ -191,7 +191,7 @@ class WindowsDriver:
                         boundary()
                     if time.monotonic() >= deadline:
                         raise Pause(Reason.BUDGET_EXHAUSTED, {"budget": "native_deadline"})
-                    if not self._connection.poll(0.025):
+                    if not self._connection.poll(0.005):
                         if not self._process.is_alive():
                             raise DriverError("native worker exited without a result")
                         continue

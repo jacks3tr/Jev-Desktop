@@ -189,6 +189,7 @@ class _FramedHandle:
 
     def read_line(self, *, deadline: float | None = None) -> bytes | None:
         """Return one newline-terminated frame, or None when the deadline expires."""
+        backoff = 0.001
         while True:
             newline = self._buffer.find(b"\n")
             if newline >= 0:
@@ -204,8 +205,10 @@ class _FramedHandle:
                     raise ConnectionClosed("peer closed the pipe")
                 raise ConnectionClosed(f"PeekNamedPipe failed ({error})")
             if available.value == 0:
-                time.sleep(0.01)
+                time.sleep(backoff)
+                backoff = min(0.01, backoff * 2.0)
                 continue
+            backoff = 0.001
             chunk = ctypes.create_string_buffer(min(available.value, 65536))
             read = wintypes.DWORD(0)
             if not kernel32.ReadFile(self.handle, chunk, len(chunk), ctypes.byref(read), None):

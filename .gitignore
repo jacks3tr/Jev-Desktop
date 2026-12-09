@@ -35,6 +35,7 @@ junit*.xml
 
 # Runtime state produced by the plugin itself
 .artifacts/
+.claude/worktrees/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

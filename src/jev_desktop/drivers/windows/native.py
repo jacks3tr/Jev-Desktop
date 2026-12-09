@@ -34,6 +34,28 @@ from . import identity as identity_module
 from . import input as input_module
 from . import uia, win32
 
+TASKBAR_CLASSES = frozenset({"Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+
+
+def _trim_edge_strip(region: Rect, strip: Rect) -> Rect:
+    """Trim an always-on-top taskbar strip off the edge of `region` it covers."""
+    intersection = region.intersect(strip)
+    if intersection.is_empty:
+        return region
+    if intersection == region:
+        return Rect(0, 0, 0, 0)
+    # Candidate uncovered sub-rectangles on each side of the strip; pick the largest remaining area.
+    candidates = [
+        Rect(region.left, region.top, region.right, intersection.top),  # above bottom taskbar
+        Rect(region.left, intersection.bottom, region.right, region.bottom),  # below top taskbar
+        Rect(region.left, region.top, intersection.left, region.bottom),  # left of right taskbar
+        Rect(intersection.right, region.top, region.right, region.bottom),  # right of left taskbar
+    ]
+    non_empty = [rect for rect in candidates if not rect.is_empty]
+    if not non_empty:
+        return Rect(0, 0, 0, 0)
+    return max(non_empty, key=lambda rect: rect.width * rect.height)
+
 
 class NativeWindowsDriver:
     def __init__(self, *, evidence_dir: str | Path | None = None) -> None:
@@ -44,7 +66,8 @@ class NativeWindowsDriver:
         self._apps: dict[str, AppRef] = {}
         self._snapshots: dict[str, Snapshot] = {}
         self._captures: dict[str, Capture] = {}
-        self._tiles: dict[str, dict[tuple[int, int], int]] = {}  # evidence_id -> source_rect tile checksums
+        self._tiles: dict[str, dict[tuple[int, int], int]] = {}  # evidence_id -> cached tile checksums
+        self._pixels: dict[str, tuple[Rect, bytes]] = {}  # evidence_id -> (source_rect, full-res BGRA)
         self._app_by_key: dict[tuple[int, float], str] = {}
         self._pid_by_app: dict[str, int] = {}
         self._scope: dict[str, tuple[int, str]] = {}  # window_ref -> (hwnd, app_ref)
@@ -66,6 +89,9 @@ class NativeWindowsDriver:
         self.registry.clear()
         self._apps.clear()
         self._snapshots.clear()
+        self._captures.clear()
+        self._tiles.clear()
+        self._pixels.clear()
         self._app_by_key.clear()
         self._pid_by_app.clear()
         self._scope.clear()
@@ -214,7 +240,8 @@ class NativeWindowsDriver:
             windows = self._observe_windows(scope.app_ref)
             windows = self._scoped_windows(scope, windows)
             if not windows:
-                raise DriverError("no windows in scope for observation")
+                detail = self._explain_missing_windows(scope)
+                raise DriverError(f"no windows in scope for observation{detail}")
             pairs = [(window.window_ref, self.registry.windows[window.window_ref].hwnd) for window in windows]
             snapshot = uia.observe(
                 self.worker,
@@ -234,7 +261,33 @@ class NativeWindowsDriver:
         self._snapshots[scope.app_ref] = snapshot
         self._captures.clear()
         self._tiles.clear()
+        self._pixels.clear()
         return snapshot
+
+    def _explain_missing_windows(self, scope: ScopeSpec) -> str:
+        if not scope.window_refs:
+            return ""
+        pid = self._pid_by_app.get(scope.app_ref)
+        reasons: list[str] = []
+        for ref in scope.window_refs[:4]:
+            handle = self.registry.windows.get(ref)
+            if handle is None:
+                reasons.append(f"{ref}=unknown")
+                continue
+            hwnd = handle.hwnd
+            if not win32.user32.IsWindow(hwnd):
+                reasons.append(f"{ref}=closed")
+            elif pid is not None and win32.window_process_id(hwnd) != pid:
+                reasons.append(f"{ref}=process_mismatch")
+            elif not win32.user32.IsWindowVisible(hwnd):
+                reasons.append(f"{ref}=invisible")
+            elif win32.is_cloaked(hwnd):
+                reasons.append(f"{ref}=cloaked")
+            elif win32.is_owned_popup(hwnd):
+                reasons.append(f"{ref}=toolwindow")
+            else:
+                reasons.append(f"{ref}=not_in_scope")
+        return f" ({', '.join(reasons)})" if reasons else ""
 
     def snapshot(self, snapshot_id: str | None, scope: ScopeSpec) -> Snapshot:
         snapshot = self._snapshots.get(scope.app_ref)
@@ -267,6 +320,7 @@ class NativeWindowsDriver:
         if snapshot.geometry != self.screen.geometry():
             raise ContractError("display geometry changed; inspect again")
         if scope is not None:
+            explicit_region = region is not None
             try:
                 windows = self._observe_windows(scope.app_ref)
                 windows = self._scoped_windows(scope, windows)
@@ -286,15 +340,20 @@ class NativeWindowsDriver:
                     max(r.right for r in rects),
                     max(r.bottom for r in rects),
                 )
-                if region is not None and region.intersect(approved) != region:
+                if explicit_region and region is not None and region.intersect(approved) != region:
                     raise ContractError("capture crop is outside the approved foreground window")
-                region = region or approved.intersect(win32.frame_rect(foreground))
+                if not explicit_region:
+                    region = approved.intersect(win32.frame_rect(foreground))
+                    region = self._clip_taskbars(foreground, region)
+                    if region.is_empty:
+                        raise DriverError("approved capture region is completely covered by the taskbar")
                 observed = next(
                     (w for w in snapshot.windows if win32.root_window(self.window_handle(w.window_ref)) == foreground),
                     None,
                 )
                 if observed is None or observed.rect != approved:
                     raise ContractError("window moved since observation; inspect again")
+                assert region is not None
                 self._require_uncovered(foreground, region)
             else:
                 raise DriverError("approved application is not foreground; refusing unrelated screen capture")
@@ -325,9 +384,32 @@ class NativeWindowsDriver:
             path.unlink(missing_ok=True)
             raise
         self._captures[capture.evidence.evidence_id] = capture
-        source = capture.source_rect
-        self._tiles[capture.evidence.evidence_id] = capture_module.tile_checksums(source.width, source.height, pixels)
+        # Defer tile CRC32 hashing until a coordinate action actually resolves a point on this screenshot.
+        self._pixels[capture.evidence.evidence_id] = (capture.source_rect, pixels)
         return capture
+
+    def _clip_taskbars(self, hwnd: int, region: Rect) -> Rect:
+        """Trim always-on-top taskbar strips from a default window capture so slight overlap still captures."""
+        clipped = region
+        for candidate in win32.enum_top_level_windows():
+            if candidate == hwnd:
+                break
+            if not win32.user32.IsWindowVisible(candidate) or win32.is_cloaked(candidate):
+                continue
+            try:
+                class_name = win32.window_class(candidate)
+            except DriverError:
+                continue
+            if class_name not in TASKBAR_CLASSES:
+                continue
+            try:
+                strip = win32.frame_rect(candidate)
+            except DriverError:
+                continue
+            clipped = _trim_edge_strip(clipped, strip)
+            if clipped.is_empty:
+                break
+        return clipped
 
     def _require_uncovered(self, hwnd: int, region: Rect) -> None:
         for candidate in win32.enum_top_level_windows():
@@ -384,7 +466,23 @@ class NativeWindowsDriver:
         fresh = capture_module.tile_checksums(
             near.width, near.height, self.screen.grab_bgra(near), origin=(column, row)
         )
-        expected = self._tiles.get(point.evidence_id, {})
+        expected = self._tiles.get(point.evidence_id)
+        if expected is None:
+            stored = self._pixels.get(point.evidence_id)
+            if stored is not None:
+                stored_rect, stored_bgra = stored
+                cropped = capture_module.crop_bgra(
+                    stored_rect.width,
+                    stored_rect.height,
+                    stored_bgra,
+                    near.left - stored_rect.left,
+                    near.top - stored_rect.top,
+                    near.right - stored_rect.left,
+                    near.bottom - stored_rect.top,
+                )
+                expected = capture_module.tile_checksums(near.width, near.height, cropped, origin=(column, row))
+            else:
+                expected = {}
         if any(expected.get(key) != checksum for key, checksum in fresh.items()):
             raise ContractError("screenshot content changed; inspect again before coordinate input")
         return x, y

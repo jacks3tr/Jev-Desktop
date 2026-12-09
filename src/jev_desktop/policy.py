@@ -826,18 +826,28 @@ def summarize_state_for_policy(
     }
 
 
+MAX_POLICY_FIELD_CHARS = 240
+
+
+def _clip_policy_text(value: Any, limit: int = MAX_POLICY_FIELD_CHARS) -> str:
+    text = str(value)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
 def describe_element(element: Mapping[str, Any], *, operation: Operation | None = None) -> str:
     """Human-readable candidate description: enough context for a target choice."""
     parts = [f"[{element.get('index')}] {element.get('role')}"]
     name = element.get("name")
     if name:
-        parts.append(f"name={json.dumps(name, ensure_ascii=False)}")
+        parts.append(f"name={json.dumps(_clip_policy_text(name), ensure_ascii=False)}")
     value = element.get("value")
     if value:
-        parts.append(f"value={json.dumps(value, ensure_ascii=False)}")
+        parts.append(f"value={json.dumps(_clip_policy_text(value), ensure_ascii=False)}")
     path = element.get("path") or []
     if path:
-        parts.append("path=" + " > ".join(str(step) for step in path[-3:]))
+        parts.append("path=" + " > ".join(_clip_policy_text(step, 80) for step in path[-3:]))
     state = element.get("state") or {}
     if state:
         interesting = {
