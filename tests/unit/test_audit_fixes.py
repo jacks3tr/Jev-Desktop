@@ -422,6 +422,8 @@ def test_lazy_tile_checksums_validate_only_near_point(monkeypatch):
         (["ctrl", "enter"], [0x11, 0x0D]),
         (["shift", "enter"], [0x10, 0x0D]),
         (["f12"], [0x7B]),
+        (["win", "ctrl", "a"], [0x11, 0x5B, 0x41]),
+        (["ctrl", "win", "x"], [0x11, 0x5B, 0x58]),
         (["ctrl", "shift", "i"], [0x11, 0x10, 0x49]),
         (["control", "c"], [0x11, 0x43]),
         (["return"], [0x0D]),
@@ -650,6 +652,8 @@ def test_scroll_probes_interior_fallback_point_when_center_is_covered(monkeypatc
     monkeypatch.setattr(native_input, "live_state", lambda *_: state)
     # Center (300, 300) is covered, top-left quadrant (200, 200) is open.
     monkeypatch.setattr(native_input, "_hit_ok", lambda _w, _h, x, y: (x, y) != (300, 300))
+    monkeypatch.setattr(uia, "wheel_reaches", lambda *_a, **_k: True)
+    monkeypatch.setattr(uia, "scroll_percent", lambda *_a, **_k: None)
     monkeypatch.setattr(win32, "virtual_screen", lambda: Rect(0, 0, 2560, 1440))
     monkeypatch.setattr(win32, "cursor_position", lambda: (0, 0))
     monkeypatch.setattr(win32, "set_cursor_position", lambda *_: None)

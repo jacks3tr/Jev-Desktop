@@ -141,6 +141,7 @@ def test_text_replacement_waits_for_readback_without_retyping(monkeypatch):
     monkeypatch.setattr(native_input, "time", real_time)
 
     # Multi-line Win32 edits read typed "\n" back as CRLF.
+    monkeypatch.setattr(uia, "chromium_multiline", lambda *_: None)
     request.text = "first\nsecond\rthird"
     monkeypatch.setattr(native_input, "_typing_value", lambda *_: "first\r\nsecond\r\nthird")
     receipt = native_input.execute(driver, request, lambda: None, NS(app_ref="app"))

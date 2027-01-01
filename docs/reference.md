@@ -12,7 +12,7 @@ security boundary.
 Screenshots require a foreground scoped window without overlapping application windows. Default
 window captures automatically trim always-on-top taskbar strips so slight taskbar overlap still
 captures the visible portion; explicit crops under the taskbar or any other covering window are
-refused. Coordinate actions check screenshot freshness and geometry before input. Screenshots do
+refused, as is a window its application excludes from screen capture. Coordinate actions check screenshot freshness and geometry before input. Screenshots do
 not classify arbitrary sensitive content. Use `inspect --no-screenshot` or MCP
 `include_screenshot: false` to skip capture.
 

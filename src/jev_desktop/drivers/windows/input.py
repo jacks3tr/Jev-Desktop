@@ -105,6 +105,8 @@ SUPPORTED_CHORDS = {
     "ctrl+tab",
     "ctrl+v",
     "ctrl+w",
+    "ctrl+win+a",
+    "ctrl+win+x",
     "ctrl+x",
     "ctrl+y",
     "ctrl+z",
@@ -322,8 +324,11 @@ def _describe_hit(worker: uia.UiaWorker, x: int, y: int) -> dict[str, Any] | Non
         return None
 
 
+SCROLL_EDGE = 8
+
+
 def _scroll_points(rect: Rect, screen: Rect) -> list[tuple[int, int]]:
-    """Center plus interior quadrant points so a sticky header/overlay at center does not block SCROLL."""
+    """Center, interior quadrants, then edges, to get past a header, overlay, or nested scroller at center."""
     cx, cy = rect.center()
     candidates = [
         (cx, cy),
@@ -331,6 +336,10 @@ def _scroll_points(rect: Rect, screen: Rect) -> list[tuple[int, int]]:
         (rect.left + max(1, (rect.width * 3) // 4), rect.top + max(1, rect.height // 4)),
         (rect.left + max(1, rect.width // 4), rect.top + max(1, (rect.height * 3) // 4)),
         (rect.left + max(1, (rect.width * 3) // 4), rect.top + max(1, (rect.height * 3) // 4)),
+        (rect.left + SCROLL_EDGE, cy),
+        (rect.right - 1 - SCROLL_EDGE, cy),
+        (cx, rect.top + SCROLL_EDGE),
+        (cx, rect.bottom - 1 - SCROLL_EDGE),
     ]
     seen: set[tuple[int, int]] = set()
     points: list[tuple[int, int]] = []
@@ -631,10 +640,13 @@ def execute(
     x, y = require_user_path_ready(handle, state)
     if request.operation is Operation.SCROLL:
         screen = win32.virtual_screen()
-        hit_point = next(
-            (pt for pt in _scroll_points(state.rect, screen) if _hit_ok(worker, handle, pt[0], pt[1])),
-            None,
-        )
+        horizontal = bool(request.scroll.get("horizontal"))
+        hits = (pt for pt in _scroll_points(state.rect, screen) if _hit_ok(worker, handle, *pt))
+        hit_point = next(hits, None)
+        if hit_point is not None and not uia.wheel_reaches(worker, handle, *hit_point, horizontal=horizontal):
+            hit_point = next(
+                (pt for pt in hits if uia.wheel_reaches(worker, handle, *pt, horizontal=horizontal)), hit_point
+            )
         if hit_point is None:
             detail: dict[str, Any] = {
                 "reason": "the point under the target is covered by a different control",
@@ -670,7 +682,7 @@ def execute(
 
     if request.operation is Operation.SCROLL:
         notches = _scroll_notches(request)
-        horizontal = bool(request.scroll.get("horizontal"))
+        before = uia.scroll_percent(worker, handle, horizontal=horizontal)
         guard()
         previous = win32.cursor_position()
         try:
@@ -681,13 +693,10 @@ def execute(
             ) from exc
         finally:
             _restore_cursor(previous, (x, y))
-        return _receipt(
-            request,
-            DispatchMechanism.SEND_INPUT_MOUSE,
-            inserted,
-            started,
-            notes=(f"point={x},{y}", f"notches={notches}"),
-        )
+        scroll_notes = [f"point={x},{y}", f"notches={notches}"]
+        if before is not None and not _scrolled(worker, handle, before, horizontal=horizontal):
+            scroll_notes.append("scroll position did not change")
+        return _receipt(request, DispatchMechanism.SEND_INPUT_MOUSE, inserted, started, notes=tuple(scroll_notes))
 
     if request.operation is Operation.SELECT:
         if not request.option_label:
@@ -722,6 +731,13 @@ def execute(
     if request.operation is Operation.TYPE_TEXT:
         if request.text is None:
             raise DriverError("TYPE_TEXT requires fixture text")
+        lines = _newlines(request.text).split("\n")
+        # Chromium discards a typed line feed, and a bare Enter would send a chat draft.
+        multiline = uia.chromium_multiline(worker, handle) if len(lines) > 1 else None
+        if multiline is False:
+            raise Pause(
+                Reason.UNSUPPORTED_CONTROL, {"reason": "the text has line breaks but the field takes a single line"}
+            )
         guard()
         previous = win32.cursor_position()
         try:
@@ -755,6 +771,11 @@ def execute(
             guard()
             if request.replace_existing and not request.text:
                 inserted += win32.key_chord([VK_BY_NAME["delete"]])
+            elif multiline:
+                for index, line in enumerate(lines):
+                    if index:
+                        inserted += win32.key_chord([VK_BY_NAME["shift"], VK_BY_NAME["enter"]])
+                    inserted += win32.type_unicode(line)
             else:
                 inserted += win32.type_unicode(request.text)
         except UncertainEffect:
@@ -817,6 +838,16 @@ def _restore_cursor(previous: tuple[int, int], placed: tuple[int, int]) -> None:
             win32.set_cursor_position(*previous)
     except DriverError:  # no readable cursor (another desktop has the input): leave it
         pass
+
+
+def _scrolled(worker: uia.UiaWorker, handle: uia.ElementHandle, before: float, *, horizontal: bool) -> bool:
+    """Wait briefly for the scroll position to leave `before`; an unreadable position counts as moved."""
+    deadline = time.monotonic() + 0.5
+    while uia.scroll_percent(worker, handle, horizontal=horizontal) == before:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.04)
+    return True
 
 
 def _newlines(text: str) -> str:
