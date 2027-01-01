@@ -22,6 +22,9 @@ value, text, or path contains it, and returns only those. A `traversal node budg
 not prove the control is absent. Returned observations omit unnamed rows that offer no action.
 A `no page content is exposed yet` note means a browser or Electron window returned only its
 frame, because its page had not answered the first accessibility request: inspect again.
+A `rendered visibility was not proven` note means a page was left out because it is not showing,
+such as a sleeping tab, or is fully covered: if you need it, select its tab or focus its window,
+then inspect again.
 
 Jev receives structured accessibility data: control labels, values, focus, selection, and
 recent actions. It never sees screenshots. Read `coverage` and `truncation` before assuming a
