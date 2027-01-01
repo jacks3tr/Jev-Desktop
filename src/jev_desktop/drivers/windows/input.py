@@ -105,6 +105,8 @@ SUPPORTED_CHORDS = {
     "ctrl+tab",
     "ctrl+v",
     "ctrl+w",
+    "ctrl+win+a",
+    "ctrl+win+x",
     "ctrl+x",
     "ctrl+y",
     "ctrl+z",
@@ -322,8 +324,11 @@ def _describe_hit(worker: uia.UiaWorker, x: int, y: int) -> dict[str, Any] | Non
         return None
 
 
+SCROLL_EDGE = 8
+
+
 def _scroll_points(rect: Rect, screen: Rect) -> list[tuple[int, int]]:
-    """Center plus interior quadrant points so a sticky header/overlay at center does not block SCROLL."""
+    """Center, interior quadrants, then edges, to get past a header, overlay, or nested scroller at center."""
     cx, cy = rect.center()
     candidates = [
         (cx, cy),
@@ -331,6 +336,10 @@ def _scroll_points(rect: Rect, screen: Rect) -> list[tuple[int, int]]:
         (rect.left + max(1, (rect.width * 3) // 4), rect.top + max(1, rect.height // 4)),
         (rect.left + max(1, rect.width // 4), rect.top + max(1, (rect.height * 3) // 4)),
         (rect.left + max(1, (rect.width * 3) // 4), rect.top + max(1, (rect.height * 3) // 4)),
+        (rect.left + SCROLL_EDGE, cy),
+        (rect.right - 1 - SCROLL_EDGE, cy),
+        (cx, rect.top + SCROLL_EDGE),
+        (cx, rect.bottom - 1 - SCROLL_EDGE),
     ]
     seen: set[tuple[int, int]] = set()
     points: list[tuple[int, int]] = []
@@ -631,10 +640,13 @@ def execute(
     x, y = require_user_path_ready(handle, state)
     if request.operation is Operation.SCROLL:
         screen = win32.virtual_screen()
-        hit_point = next(
-            (pt for pt in _scroll_points(state.rect, screen) if _hit_ok(worker, handle, pt[0], pt[1])),
-            None,
-        )
+        horizontal = bool(request.scroll.get("horizontal"))
+        hits = (pt for pt in _scroll_points(state.rect, screen) if _hit_ok(worker, handle, *pt))
+        hit_point = next(hits, None)
+        if hit_point is not None and not uia.wheel_reaches(worker, handle, *hit_point, horizontal=horizontal):
+            hit_point = next(
+                (pt for pt in hits if uia.wheel_reaches(worker, handle, *pt, horizontal=horizontal)), hit_point
+            )
         if hit_point is None:
             detail: dict[str, Any] = {
                 "reason": "the point under the target is covered by a different control",
@@ -670,7 +682,8 @@ def execute(
 
     if request.operation is Operation.SCROLL:
         notches = _scroll_notches(request)
-        horizontal = bool(request.scroll.get("horizontal"))
+        # A provider that hangs here raises before any input.
+        before = uia.scroll_percent(worker, handle, horizontal=horizontal)
         guard()
         previous = win32.cursor_position()
         try:
@@ -681,13 +694,10 @@ def execute(
             ) from exc
         finally:
             _restore_cursor(previous, (x, y))
-        return _receipt(
-            request,
-            DispatchMechanism.SEND_INPUT_MOUSE,
-            inserted,
-            started,
-            notes=(f"point={x},{y}", f"notches={notches}"),
-        )
+        scroll_notes = [f"point={x},{y}", f"notches={notches}"]
+        if before is not None and (problem := _scroll_problem(worker, handle, before, horizontal=horizontal)):
+            scroll_notes.append(problem)
+        return _receipt(request, DispatchMechanism.SEND_INPUT_MOUSE, inserted, started, notes=tuple(scroll_notes))
 
     if request.operation is Operation.SELECT:
         if not request.option_label:
@@ -722,6 +732,10 @@ def execute(
     if request.operation is Operation.TYPE_TEXT:
         if request.text is None:
             raise DriverError("TYPE_TEXT requires fixture text")
+        # Multi-line Win32 edits read back CRLF for every typed "\n".
+        expected = _newlines(request.text)
+        value_pattern = _line_break_pattern(worker, handle, request) if "\n" in expected else None
+        mechanism = DispatchMechanism.SEND_INPUT_KEYBOARD
         guard()
         previous = win32.cursor_position()
         try:
@@ -746,7 +760,7 @@ def execute(
                     mechanism=DispatchMechanism.SEND_INPUT_MOUSE,
                 )
             guard()
-            if request.replace_existing:
+            if request.replace_existing and value_pattern is None:
                 # Real fields arrive prefilled or with placeholder text selected. Typing over
                 # the selection is what a person does; appending silently produces values like
                 # "*.txtC:\\path\\file.txt" that no dialog accepts.
@@ -755,34 +769,35 @@ def execute(
             guard()
             if request.replace_existing and not request.text:
                 inserted += win32.key_chord([VK_BY_NAME["delete"]])
+            elif value_pattern is not None:
+                mechanism = DispatchMechanism.UIA_PATTERN
+                worker.submit(lambda _: value_pattern.SetValue(expected), timeout=request.deadline_s)
+                inserted += 1
             else:
                 inserted += win32.type_unicode(request.text)
         except UncertainEffect:
             raise
         except BaseException as exc:
-            raise UncertainEffect(
-                f"keyboard dispatch failed: {exc}", mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD
-            ) from exc
+            raise UncertainEffect(f"text dispatch failed: {exc}", mechanism=mechanism) from exc
         finally:
             _restore_cursor(previous, (x, y))
         type_notes = [f"chars={len(request.text)}"]
-        # Multi-line Win32 edits read back CRLF for every typed "\n".
-        expected = _newlines(request.text)
         approved_window = registry.windows.get(handle.window_ref) if registry is not None else None
         mono_deadline = time.monotonic() + max(0.0, request.deadline_s - max(0.0, time.time() - started))
         poll_s = 0.01
+        confirm = request.replace_existing or value_pattern is not None
         try:
             observed = _typing_value(worker, handle, approved_window)
-            if observed is None and request.replace_existing:
+            if observed is None and confirm:
                 raise UncertainEffect(
                     "text was dispatched but the field has no readable confirmation; inspect before retrying",
-                    mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD,
+                    mechanism=mechanism,
                 )
-            while request.replace_existing and observed is not None and _newlines(observed) != expected:
+            while confirm and observed is not None and _newlines(observed) != expected:
                 if time.monotonic() >= mono_deadline:
                     raise UncertainEffect(
                         "text was dispatched but the field has not confirmed it; inspect before retrying",
-                        mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD,
+                        mechanism=mechanism,
                     )
                 guard()
                 time.sleep(poll_s)
@@ -791,18 +806,18 @@ def execute(
                 if observed is None:
                     raise UncertainEffect(
                         "text was dispatched but readback became unavailable; inspect before retrying",
-                        mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD,
+                        mechanism=mechanism,
                     )
         except UncertainEffect:
             raise
         except BaseException as exc:
             raise UncertainEffect(
                 f"text was dispatched but readback failed: {exc}",
-                mechanism=DispatchMechanism.SEND_INPUT_KEYBOARD,
+                mechanism=mechanism,
             ) from exc
         if observed is not None and _newlines(observed) != expected:
             type_notes.append("observed value differs from dispatched text")
-        return _receipt(request, DispatchMechanism.SEND_INPUT_KEYBOARD, inserted, started, notes=tuple(type_notes))
+        return _receipt(request, mechanism, inserted, started, notes=tuple(type_notes))
 
     raise Pause(Reason.UNSUPPORTED_CONTROL, {"operation": request.operation.value})
 
@@ -817,6 +832,56 @@ def _restore_cursor(previous: tuple[int, int], placed: tuple[int, int]) -> None:
             win32.set_cursor_position(*previous)
     except DriverError:  # no readable cursor (another desktop has the input): leave it
         pass
+
+
+def _scroll_problem(worker: uia.UiaWorker, handle: uia.ElementHandle, before: float, *, horizontal: bool) -> str | None:
+    """Wait briefly for the scroll position to leave `before`; the wheel was already sent, so never raise."""
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            position = uia.scroll_percent(worker, handle, horizontal=horizontal)
+        except DriverError:
+            position = None
+        if position is None:
+            return "scroll position could not be read"
+        if position != before:
+            return None
+        if time.monotonic() >= deadline:
+            return "scroll position did not change"
+        time.sleep(0.04)
+
+
+def _line_break_pattern(worker: uia.UiaWorker, handle: uia.ElementHandle, request: ActionRequest) -> Any | None:
+    """The value pattern that enters line breaks in a Chromium field; None for other frameworks.
+
+    Chromium discards a typed line feed, and any Enter chord can submit: an editor is free to bind
+    Shift+Enter to send or run. Setting the value fires no key events.
+    """
+    multiline = uia.chromium_multiline(worker, handle)
+    if multiline is None:
+        return None
+    if not multiline:
+        raise Pause(
+            Reason.UNSUPPORTED_CONTROL, {"reason": "the text has line breaks but the field takes a single line"}
+        )
+
+    def read(_worker: uia.UiaWorker) -> tuple[Any | None, Any]:
+        pattern = _pattern(handle.element, "UIA_ValuePatternId", 10002)
+        if pattern is None or pattern.CurrentIsReadOnly:
+            return None, None
+        return pattern, handle.element.GetCurrentPropertyValue(uia.PROP_VALUE)
+
+    pattern, current = worker.submit(read, timeout=10.0)
+    if pattern is None:
+        raise Pause(Reason.UNSUPPORTED_CONTROL, {"reason": "the field does not accept text with line breaks"})
+    # An empty rich editor still reports the line break of its one blank paragraph.
+    if not request.replace_existing and (not isinstance(current, str) or current.strip("\n")):
+        # Rewriting the existing text to append to it would drop its formatting and mentions.
+        raise Pause(
+            Reason.UNSUPPORTED_CONTROL,
+            {"reason": "text with line breaks cannot be appended to existing text; replace the whole text"},
+        )
+    return pattern
 
 
 def _newlines(text: str) -> str:

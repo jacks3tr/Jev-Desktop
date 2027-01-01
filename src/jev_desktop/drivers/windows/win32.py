@@ -311,6 +311,8 @@ gdi32.CreateDIBSection.argtypes = [
 gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
 gdi32.SelectObject.restype = wintypes.HGDIOBJ
+user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
 gdi32.BitBlt.argtypes = [
     wintypes.HDC,
     ctypes.c_int,
@@ -619,6 +621,12 @@ def frame_rect(hwnd: int) -> Rect:
         ):
             return rect.as_rect()
     return window_rect(hwnd)
+
+
+def capture_excluded(hwnd: int) -> bool:
+    """Whether the window opted out of screen capture (SetWindowDisplayAffinity)."""
+    affinity = wintypes.DWORD()
+    return bool(user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity))) and affinity.value != 0
 
 
 def is_cloaked(hwnd: int) -> bool:

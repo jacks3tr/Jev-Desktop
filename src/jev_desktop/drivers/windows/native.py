@@ -354,6 +354,11 @@ class NativeWindowsDriver:
                 if observed is None or observed.rect != approved:
                     raise ContractError("window moved since observation; inspect again")
                 assert region is not None
+                if win32.capture_excluded(foreground):
+                    # Windows would return black or whatever is behind the window, which is outside the scope.
+                    raise DriverError(
+                        "the application excludes this window from screen capture; use its accessibility observation"
+                    )
                 self._require_uncovered(foreground, region)
             else:
                 raise DriverError("approved application is not foreground; refusing unrelated screen capture")

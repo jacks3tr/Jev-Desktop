@@ -91,6 +91,11 @@ PROP_PROCESS_ID = _prop("UIA_ProcessIdPropertyId", 30002)
 PROP_HELP_TEXT = _prop("UIA_HelpTextPropertyId", 30013)
 PROP_ITEM_STATUS = _prop("UIA_ItemStatusPropertyId", 30026)
 PROP_IS_MODAL = _prop("UIA_WindowIsModalPropertyId", 30029)
+PROP_ARIA_PROPERTIES = _prop("UIA_AriaPropertiesPropertyId", 30102)
+PROP_SCROLL_X = _prop("UIA_ScrollHorizontalScrollPercentPropertyId", 30053)
+PROP_SCROLL_Y = _prop("UIA_ScrollVerticalScrollPercentPropertyId", 30055)
+PROP_SCROLLABLE_X = _prop("UIA_ScrollHorizontallyScrollablePropertyId", 30057)
+PROP_SCROLLABLE_Y = _prop("UIA_ScrollVerticallyScrollablePropertyId", 30058)
 
 AVAILABILITY = {
     "invoke": _prop("UIA_IsInvokePatternAvailablePropertyId", 30031),
@@ -132,6 +137,9 @@ CACHE_PROPERTIES = [
 # Patterns are fetched live only for the single dispatched target in input.py; caching
 # COM pattern interfaces on every walked node adds cross-process marshaling for zero reads.
 CACHE_PATTERNS: list[int] = []
+
+DOCUMENT_CONTROL_TYPE = 50030
+TREE_SCOPE_DESCENDANTS = 4
 
 CONTROL_TYPES: dict[int, str] = {
     50000: "button",
@@ -222,6 +230,7 @@ QUERY_NODE_BUDGET = 10_000
 # Nodes a deferred offscreen subtree walks before the next queued one gets a turn.
 DEFERRED_TURN = 32
 QUERY_SECONDS = 8.0
+PAGE_SECONDS = 1.0  # shared by all Chromium windows of one observation
 
 
 @dataclass
@@ -404,6 +413,11 @@ class UiaWorker:
             return self.automation.GetFocusedElementBuildCache(self._cache)
         except Exception:
             return None
+
+    def has_document(self, element: Any) -> bool:
+        """Whether any page document is exposed below the element."""
+        condition = self.automation.CreatePropertyCondition(PROP_CONTROL_TYPE, DOCUMENT_CONTROL_TYPE)
+        return bool(element.FindFirst(TREE_SCOPE_DESCENDANTS, condition))
 
     def children(self, element: Any) -> Iterable[Any]:
         """Fetch cached siblings lazily so a wide provider cannot allocate an entire row set."""
@@ -776,6 +790,7 @@ def observe(
         content_seen = 0
         traversal = [0]
         rows_dropped: list[int] = []
+        page_deadline = time.perf_counter() + PAGE_SECONDS
         for window_ref, hwnd in ordered_windows:
             observed_runtime_ids: dict[tuple[int, ...], str] = {}
             scroll_targets: set[tuple[int, ...]] = set()
@@ -813,6 +828,15 @@ def observe(
                 truncation.append(f"window {window_ref}: {exc}")
                 coverage = Coverage.PARTIAL
                 continue
+            # Owned Chromium windows are often native bubbles and dialogs without a page. Once the
+            # query budget is spent, the walk below reports that instead.
+            if (
+                chromium_window
+                and not owner_hwnd
+                and time.perf_counter() < deadline
+                and not _await_page(worker, root, min(page_deadline, deadline))
+            ):
+                truncation.append(f"window {window_ref}: no page content is exposed yet; inspect again")
             if not worker.has_cached_walker:  # pragma: no cover - fallback path
                 truncation.append("cached tree walker unavailable; using flat search")
                 coverage = Coverage.PARTIAL
@@ -990,6 +1014,24 @@ def observe(
                 registry.elements.pop(element_id, None)
 
     return worker.submit(build_and_release)
+
+
+def _await_page(worker: UiaWorker, root: Any, deadline: float) -> bool:
+    """Wait for a Chromium window to expose its page.
+
+    Chromium builds the page's accessibility tree only after a client first asks for it, so until
+    the renderer answers, the window holds nothing but its frame.
+    """
+    has_document = getattr(worker, "has_document", None)
+    if has_document is None:
+        return True
+    while True:
+        with contextlib.suppress(Exception):  # the frame can be rebuilt while the page loads
+            if has_document(root):
+                return True
+        if time.perf_counter() >= deadline:
+            return False
+        time.sleep(0.05)
 
 
 def _clip_text(value: str, limit: int, query: str = "") -> str:
@@ -1475,6 +1517,53 @@ def point_hits_element(worker: UiaWorker, element: Any, x: int, y: int) -> bool:
     except Exception:
         return False
     return False
+
+
+def wheel_reaches(worker: UiaWorker, target: ElementHandle, x: int, y: int, *, horizontal: bool) -> bool:
+    """Whether a wheel turn at the point goes to the target, not to a scrollable control nested in it."""
+    scrollable = PROP_SCROLLABLE_X if horizontal else PROP_SCROLLABLE_Y
+
+    def check(_worker: UiaWorker) -> bool:
+        try:
+            current = worker.element_at_point(x, y)
+            walker = worker.automation.RawViewWalker
+            for _ in range(64):
+                if not current or worker.automation.CompareElements(current, target.element):
+                    return True
+                if _bool(current.GetCurrentPropertyValue(scrollable)):
+                    return False
+                current = walker.GetParentElement(current)
+        except Exception:
+            pass
+        return True  # unknown: the caller already proved the point hits the target
+
+    return bool(worker.submit(check, timeout=10.0))
+
+
+def scroll_percent(worker: UiaWorker, target: ElementHandle, *, horizontal: bool) -> float | None:
+    """Live scroll position, or None when the provider does not report one. Raises if it hangs."""
+    prop = PROP_SCROLL_X if horizontal else PROP_SCROLL_Y
+
+    def read(_worker: UiaWorker) -> Any:
+        try:
+            return target.element.GetCurrentPropertyValue(prop)
+        except Exception:
+            return None
+
+    value = worker.submit(read, timeout=10.0)
+    return float(value) if isinstance(value, (int, float)) and value >= 0 else None
+
+
+def chromium_multiline(worker: UiaWorker, target: ElementHandle) -> bool | None:
+    """Whether a Chromium text field takes line breaks; None for other frameworks."""
+
+    def read(_worker: UiaWorker) -> bool | None:
+        if target.element.GetCurrentPropertyValue(PROP_FRAMEWORK) != "Chrome":
+            return None
+        aria = target.element.GetCurrentPropertyValue(PROP_ARIA_PROPERTIES)
+        return "multiline=true" in str(aria).split(";")
+
+    return worker.submit(read, timeout=10.0)
 
 
 def hit_is_descendant_or_self(

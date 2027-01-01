@@ -20,6 +20,8 @@ executable path contains it, such as `notepad` or a document name; a display nam
 value, text, or path contains it, and returns only those. A `traversal node budget reached` or
 `query search time limit reached` note means the search stopped early, so an empty result does
 not prove the control is absent. Returned observations omit unnamed rows that offer no action.
+A `no page content is exposed yet` note means a browser or Electron window returned only its
+frame, because its page had not answered the first accessibility request: inspect again.
 
 Jev receives structured accessibility data: control labels, values, focus, selection, and
 recent actions. It never sees screenshots. Read `coverage` and `truncation` before assuming a
@@ -142,6 +144,16 @@ so you can `FOCUS_WINDOW` and retry with the same `snapshot_id`.
 | `HOTKEY` | `window_ref`, `hotkey`, for example `["ctrl", "l"]` |
 | `SCROLL` | `window_ref`, `element_id`, `scroll`; positive `notches` scroll up, negative down, for example `{"notches": -3}` |
 
+Line breaks in `text` stay line breaks. In browser and Electron fields Jev sets text that has line
+breaks as one value instead of typing it, so no key press can send a chat draft or run a cell. It
+pauses with `unsupported_control` before any input when the field takes a single line, offers no
+way to set its value, or already holds text and `replace_existing` is false.
+
+`SCROLL` aims past scrollable areas nested in the target. A `scroll position did not change` note
+on the receipt means the target is already at that end or something else took the wheel, and
+`scroll position could not be read` means the wheel was sent but its effect is unknown: inspect
+before scrolling again.
+
 Explicit targets need no TypeSafe key; task handoffs and `target_description` require one.
 
 Jev has no `HOVER`, `DRAG`, or `RESIZE` operation and accepts no supplied audio-file payload.
@@ -153,7 +165,9 @@ adds nothing to Jev's decisions. Set `include_screenshot: false` on MCP inspecti
 not need one; screenshots default on and can make results large. Screenshots need a scoped window in the foreground, and
 inspection never focuses one, so use `FOCUS_WINDOW` first. Default window captures clip
 always-on-top taskbar strips automatically so slight taskbar overlap still captures the visible
-region, while refusing other covering windows. For a screenshot-based click,
+region, while refusing other covering windows. An application can exclude a window from screen
+capture; Jev then refuses the screenshot, so work from the accessibility observation.
+For a screenshot-based click,
 toggle, or scroll, supply `point` instead of `element_id` with exact keys:
 `{"evidence_id": "...", "source_rect": {"left": ..., "top": ..., "right": ..., "bottom": ...}, "scale": ..., "image_width": ..., "image_height": ..., "geometry_epoch": ..., "x": ..., "y": ...}`
 (copy `evidence_id`, `source_rect`, `scale`, `image_width`, `image_height`, and `geometry.epoch`
