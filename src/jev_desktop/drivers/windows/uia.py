@@ -828,8 +828,14 @@ def observe(
                 truncation.append(f"window {window_ref}: {exc}")
                 coverage = Coverage.PARTIAL
                 continue
-            # Owned Chromium windows are often native bubbles and dialogs without a page.
-            if chromium_window and not owner_hwnd and not _await_page(worker, root, page_deadline):
+            # Owned Chromium windows are often native bubbles and dialogs without a page. Once the
+            # query budget is spent, the walk below reports that instead.
+            if (
+                chromium_window
+                and not owner_hwnd
+                and time.perf_counter() < deadline
+                and not _await_page(worker, root, min(page_deadline, deadline))
+            ):
                 truncation.append(f"window {window_ref}: no page content is exposed yet; inspect again")
             if not worker.has_cached_walker:  # pragma: no cover - fallback path
                 truncation.append("cached tree walker unavailable; using flat search")
@@ -1535,12 +1541,16 @@ def wheel_reaches(worker: UiaWorker, target: ElementHandle, x: int, y: int, *, h
 
 
 def scroll_percent(worker: UiaWorker, target: ElementHandle, *, horizontal: bool) -> float | None:
-    """Live scroll position, or None when the provider does not report one."""
+    """Live scroll position, or None when the provider does not report one. Raises if it hangs."""
     prop = PROP_SCROLL_X if horizontal else PROP_SCROLL_Y
-    try:
-        value = worker.submit(lambda _: target.element.GetCurrentPropertyValue(prop), timeout=10.0)
-    except Exception:
-        return None
+
+    def read(_worker: UiaWorker) -> Any:
+        try:
+            return target.element.GetCurrentPropertyValue(prop)
+        except Exception:
+            return None
+
+    value = worker.submit(read, timeout=10.0)
     return float(value) if isinstance(value, (int, float)) and value >= 0 else None
 
 

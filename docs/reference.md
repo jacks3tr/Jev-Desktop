@@ -144,7 +144,7 @@ cannot change the test's acceptance criteria.
 | --- | --- |
 | `goal` | One sentence the policy reads. Say what the test proves, not how to click. |
 | `purpose` | `regression` binds required steps and their mechanisms. `exploratory` allows alternative routes and records them. |
-| `interaction_mode` | `user_path` drives mouse and keyboard, except that `SELECT` chooses an option the pointer cannot be proven to reach, such as a Chromium native select's, through its selection pattern. `semantic` uses control patterns. The runtime preserves the selected mode. |
+| `interaction_mode` | `user_path` drives mouse and keyboard, except that `SELECT` chooses an option the pointer cannot be proven to reach, such as a Chromium native select's, through its selection pattern, and `TYPE_TEXT` sets text with line breaks in Chromium fields through the value pattern. `semantic` uses control patterns. The runtime preserves the selected mode. |
 | `app_ref` | Opaque application reference from `desktop_inspect`. |
 | `expected_identity` | How the running build is bound to the artifact under test. See below. |
 | `launch_config_id` | Name of an approved launch configuration. Only used by a `LAUNCH_APP` step. |

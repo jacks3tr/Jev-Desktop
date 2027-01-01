@@ -7,7 +7,17 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from jev_desktop.contracts import Coverage, DriverError, Geometry, InputMode, Operation, Pause, Reason, Rect
+from jev_desktop.contracts import (
+    Coverage,
+    DispatchMechanism,
+    DriverError,
+    Geometry,
+    InputMode,
+    Operation,
+    Pause,
+    Reason,
+    Rect,
+)
 from jev_desktop.drivers.windows import input as native_input
 from jev_desktop.drivers.windows import uia, win32
 from jev_desktop.drivers.windows.native import NativeWindowsDriver
@@ -19,18 +29,23 @@ from jev_desktop.transports import mcp_stdio
 
 
 class Field:
-    """A text field that, like Chromium, drops a typed line feed and breaks lines on Shift+Enter."""
+    """A text field that, like Chromium, drops a typed line feed but takes one in a set value."""
 
-    def __init__(self, framework="Chrome", multiline=True):
+    CurrentIsReadOnly = False
+
+    def __init__(self, framework="Chrome", multiline=True, value=""):
         self.properties = {
             uia.PROP_FRAMEWORK: framework,
             uia.PROP_ARIA_PROPERTIES: f"expanded=false;multiline={str(multiline).lower()};required=false",
         }
-        self.value = ""
+        self.value = value
         self.sent: list[object] = []
 
     def GetCurrentPropertyValue(self, prop):
-        return self.properties.get(prop)
+        return self.value if prop == uia.PROP_VALUE else self.properties.get(prop)
+
+    def SetValue(self, text):
+        self.value = text
 
     def type(self, text):
         self.sent.append(text)
@@ -39,8 +54,6 @@ class Field:
 
     def chord(self, codes):
         self.sent.append(tuple(codes))
-        if codes == [0x10, 0x0D]:
-            self.value += "\n"
         return 2
 
 
@@ -72,9 +85,10 @@ def native_action(monkeypatch, element, operation, worker=None, **request):
     return lambda: native_input.execute(NS(worker=worker, registry=None), action, lambda: None, NS(app_ref="app:1"))
 
 
-def typing(monkeypatch, field, text):
+def typing(monkeypatch, field, text, replace_existing=True):
     clicks = []
-    act = native_action(monkeypatch, field, Operation.TYPE_TEXT, text=text, replace_existing=True)
+    act = native_action(monkeypatch, field, Operation.TYPE_TEXT, text=text, replace_existing=replace_existing)
+    monkeypatch.setattr(native_input, "_pattern", lambda element, *_: element)
     monkeypatch.setattr(native_input, "_typing_value", lambda *_: field.value)
     monkeypatch.setattr(win32, "click_at", lambda *_: clicks.append(1) or 3)
     monkeypatch.setattr(win32, "type_unicode", field.type)
@@ -82,21 +96,39 @@ def typing(monkeypatch, field, text):
     return act, clicks
 
 
-def test_line_breaks_survive_in_a_chromium_composer_without_a_bare_enter(monkeypatch):
-    field = Field()
+@pytest.mark.parametrize("existing", ["", "old draft"])
+def test_line_breaks_reach_a_chromium_composer_without_any_key_press(monkeypatch, existing):
+    field = Field(value=existing)
     act, _ = typing(monkeypatch, field, "one\r\ntwo\n\nthree")
-    assert act().dispatch_state.value == "dispatched"
+    receipt = act()
+    assert receipt.dispatch_state.value == "dispatched"
+    assert receipt.mechanism is DispatchMechanism.UIA_PATTERN
     assert field.value == "one\ntwo\n\nthree"
-    assert (0x0D,) not in field.sent, "a bare Enter would send the draft"
+    assert not field.sent, "an editor can bind any Enter chord, Shift+Enter included, to send the draft"
 
 
-def test_line_breaks_are_refused_before_input_for_a_single_line_chromium_field(monkeypatch):
-    field = Field(multiline=False)
-    act, clicks = typing(monkeypatch, field, "one\ntwo")
+@pytest.mark.parametrize("empty", ["", "\n"])
+def test_appended_line_breaks_fill_an_empty_chromium_field(monkeypatch, empty):
+    field = Field(value=empty)
+    typing(monkeypatch, field, "one\ntwo", replace_existing=False)[0]()
+    assert field.value == "one\ntwo"
+
+
+@pytest.mark.parametrize(
+    ("field", "replace_existing"),
+    [(Field(multiline=False), True), (Field(value="rich draft"), False), (None, True)],
+    ids=["single-line", "append", "no-value-pattern"],
+)
+def test_line_breaks_are_refused_before_input_when_they_cannot_be_entered(monkeypatch, field, replace_existing):
+    settable, field = field is not None, field or Field()
+    before = field.value
+    act, clicks = typing(monkeypatch, field, "one\ntwo", replace_existing)
+    if not settable:
+        monkeypatch.setattr(native_input, "_pattern", lambda *_: None)
     with pytest.raises(Pause) as paused:
         act()
     assert paused.value.reason is Reason.UNSUPPORTED_CONTROL
-    assert not clicks and not field.sent
+    assert not clicks and not field.sent and field.value == before
 
 
 def test_other_frameworks_still_receive_the_text_as_typed(monkeypatch):
@@ -145,6 +177,28 @@ def test_scroll_aims_past_a_nested_scroller_and_reports_no_movement(monkeypatch,
     assert ("scroll position did not change" in receipt.notes) is unchanged
 
 
+@pytest.mark.parametrize("hangs_on_read", [1, 2])
+def test_a_hung_scroll_read_stops_the_wheel_or_is_reported_after_it(monkeypatch, hangs_on_read):
+    reads, wheels = [], []
+
+    def submit(_fn, **_):
+        reads.append(1)
+        if len(reads) >= hangs_on_read:
+            raise DriverError("UI Automation call timed out; worker state unknown")
+        return 0.0
+
+    monkeypatch.setattr(uia, "wheel_reaches", lambda *_a, **_k: True)
+    monkeypatch.setattr(win32, "scroll_wheel", lambda *_a, **_k: wheels.append(1) or 2)
+    act = native_action(monkeypatch, None, Operation.SCROLL, NS(submit=submit), scroll={"notches": -4})
+    if hangs_on_read == 1:
+        with pytest.raises(DriverError, match="timed out"):
+            act()
+        assert not wheels
+    else:
+        assert "scroll position could not be read" in act().notes
+        assert wheels == [1]
+
+
 # --------------------------------------------------------------------------------------
 # JD-51: JSON-looking text through the MCP SDK
 # --------------------------------------------------------------------------------------
@@ -166,11 +220,11 @@ def test_mcp_text_arguments_arrive_exactly_as_sent(monkeypatch, text):
 
 
 @pytest.mark.parametrize(
-    ("ready_after", "owner", "complete"),
-    [(0, 0, True), (2, 0, True), (None, 0, False), (None, 5, True)],
-    ids=["ready", "late", "never", "owned-bubble"],
+    ("ready_after", "owner", "complete", "spent"),
+    [(0, 0, True, False), (2, 0, True, False), (None, 0, False, False), (None, 5, True, False), (0, 0, False, True)],
+    ids=["ready", "late", "never", "owned-bubble", "query-budget-spent"],
 )
-def test_a_chromium_window_without_its_page_is_not_complete(monkeypatch, ready_after, owner, complete):
+def test_a_chromium_window_without_its_page_is_not_complete(monkeypatch, ready_after, owner, complete, spent):
     class Node:
         def __init__(self, identity, role, name, children=()):
             self.children = children
@@ -207,6 +261,8 @@ def test_a_chromium_window_without_its_page_is_not_complete(monkeypatch, ready_a
     )
     worker.submit = lambda fn, **_: fn(worker)
     monkeypatch.setattr(uia, "PAGE_SECONDS", 1.0 if ready_after is not None else 0.0)
+    if spent:
+        monkeypatch.setattr(uia, "QUERY_SECONDS", 0.0)
     monkeypatch.setattr(win32, "window_rect", lambda _hwnd: Rect(0, 0, 100, 100))
     monkeypatch.setattr(win32, "window_title", lambda _hwnd: "App")
     monkeypatch.setattr(win32, "window_class", lambda _hwnd: "Chrome_WidgetWin_1")
@@ -227,7 +283,13 @@ def test_a_chromium_window_without_its_page_is_not_complete(monkeypatch, ready_a
         text_limit=100,
         include_invisible=False,
         geometry=Geometry(1, 0, 0, 100, 100, 96, 1.0),
+        query="menu" if spent else "",
     )
+    if spent:
+        assert not asked, "a page probe started after the query budget ran out"
+        assert "query search time limit reached" in snapshot.truncation
+        assert snapshot.coverage is Coverage.PARTIAL
+        return
     assert snapshot.coverage is (Coverage.COMPLETE if complete else Coverage.PARTIAL)
     assert any("no page content is exposed" in note for note in snapshot.truncation) is not complete
     assert ("Main menu" in {element.name for element in snapshot.elements}) is (ready_after is not None)

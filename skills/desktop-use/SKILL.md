@@ -144,12 +144,14 @@ so you can `FOCUS_WINDOW` and retry with the same `snapshot_id`.
 | `HOTKEY` | `window_ref`, `hotkey`, for example `["ctrl", "l"]` |
 | `SCROLL` | `window_ref`, `element_id`, `scroll`; positive `notches` scroll up, negative down, for example `{"notches": -3}` |
 
-Line breaks in `text` stay line breaks. In browser and Electron fields Jev enters each one with
-`shift+enter`, so a chat draft is not sent, and refuses text with line breaks for a single-line
-field before any input.
+Line breaks in `text` stay line breaks. In browser and Electron fields Jev sets text that has line
+breaks as one value instead of typing it, so no key press can send a chat draft or run a cell. It
+pauses with `unsupported_control` before any input when the field takes a single line, offers no
+way to set its value, or already holds text and `replace_existing` is false.
 
 `SCROLL` aims past scrollable areas nested in the target. A `scroll position did not change` note
-on the receipt means the target is already at that end or something else took the wheel: inspect
+on the receipt means the target is already at that end or something else took the wheel, and
+`scroll position could not be read` means the wheel was sent but its effect is unknown: inspect
 before scrolling again.
 
 Explicit targets need no TypeSafe key; task handoffs and `target_description` require one.
