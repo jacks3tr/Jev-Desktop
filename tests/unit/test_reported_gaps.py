@@ -17,6 +17,7 @@ from jev_desktop.contracts import (
     Pause,
     Reason,
     Rect,
+    UncertainEffect,
 )
 from jev_desktop.drivers.windows import input as native_input
 from jev_desktop.drivers.windows import uia, win32
@@ -43,6 +44,12 @@ class Field:
 
     def GetCurrentPropertyValue(self, prop):
         return self.value if prop == uia.PROP_VALUE else self.properties.get(prop)
+
+    @property
+    def CurrentValue(self):
+        if self.value is None:
+            raise OSError("value read failed")
+        return self.value
 
     def SetValue(self, text):
         self.value = text
@@ -105,6 +112,47 @@ def test_line_breaks_reach_a_chromium_composer_without_any_key_press(monkeypatch
     assert receipt.mechanism is DispatchMechanism.UIA_PATTERN
     assert field.value == "one\ntwo\n\nthree"
     assert not field.sent, "an editor can bind any Enter chord, Shift+Enter included, to send the draft"
+
+
+@pytest.mark.parametrize(
+    ("framework", "value", "value_pattern", "confirmed"),
+    [
+        ("Chrome", "", True, True),
+        ("Chrome", "\n", True, True),
+        ("Chrome", "\n\n", True, False),
+        ("Chrome", "old draft", True, False),
+        ("Chrome", None, True, False),
+        ("Chrome", "", False, False),
+        ("WPF", "", True, False),
+        ("Win32", "\n", True, False),
+    ],
+)
+def test_clearing_is_confirmed_only_by_an_empty_chromium_value(monkeypatch, framework, value, value_pattern, confirmed):
+    act, _ = typing(monkeypatch, Field(framework, value=value), "")
+    # An empty Chromium field's text reads as its placeholder or accessible name.
+    monkeypatch.setattr(native_input, "_typing_value", lambda *_: "Message")
+    if not value_pattern:
+        monkeypatch.setattr(native_input, "_pattern", lambda *_: None)
+    if confirmed:
+        assert act().notes == ("chars=0",)
+    else:
+        with pytest.raises(UncertainEffect, match="has not confirmed"):
+            act()
+
+
+def test_clearing_is_not_confirmed_while_an_image_is_left(monkeypatch):
+    act, _ = typing(monkeypatch, Field(value="\n"), "")
+    monkeypatch.setattr(native_input, "_typing_value", lambda *_: "\ufffc\n")
+    with pytest.raises(UncertainEffect, match="has not confirmed"):
+        act()
+
+
+def test_typed_text_is_never_confirmed_by_an_empty_value(monkeypatch):
+    act, _ = typing(monkeypatch, Field(), "text")
+    monkeypatch.setattr(native_input, "_typing_value", lambda *_: "Message")
+    monkeypatch.setattr(win32, "type_unicode", len)
+    with pytest.raises(UncertainEffect, match="has not confirmed"):
+        act()
 
 
 @pytest.mark.parametrize("empty", ["", "\n"])

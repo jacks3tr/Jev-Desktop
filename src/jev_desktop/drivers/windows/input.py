@@ -794,6 +794,9 @@ def execute(
                     mechanism=mechanism,
                 )
             while confirm and observed is not None and _newlines(observed) != expected:
+                # An embedded object, such as an image, is in the text but not in the value.
+                if not expected and "\ufffc" not in observed and _chromium_empty(worker, handle):
+                    break
                 if time.monotonic() >= mono_deadline:
                     raise UncertainEffect(
                         "text was dispatched but the field has not confirmed it; inspect before retrying",
@@ -815,7 +818,7 @@ def execute(
                 f"text was dispatched but readback failed: {exc}",
                 mechanism=mechanism,
             ) from exc
-        if observed is not None and _newlines(observed) != expected:
+        if not confirm and observed is not None and _newlines(observed) != expected:
             type_notes.append("observed value differs from dispatched text")
         return _receipt(request, mechanism, inserted, started, notes=tuple(type_notes))
 
@@ -886,6 +889,26 @@ def _line_break_pattern(worker: uia.UiaWorker, handle: uia.ElementHandle, reques
 
 def _newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _chromium_empty(worker: uia.UiaWorker, handle: uia.ElementHandle) -> bool:
+    """Whether a Chromium field is empty, which its text cannot show.
+
+    The text pattern of an empty field returns its placeholder or accessible name. The value
+    pattern returns nothing, or the line break of a rich editor's one blank paragraph. Reading
+    the pattern, not the property, makes a failed read raise instead of looking empty.
+    """
+
+    def read(_worker: uia.UiaWorker) -> bool:
+        if handle.element.GetCurrentPropertyValue(uia.PROP_FRAMEWORK) != "Chrome":
+            return False
+        pattern = _pattern(handle.element, "UIA_ValuePatternId", 10002)
+        return pattern is not None and pattern.CurrentValue in ("", "\n")
+
+    try:
+        return worker.submit(read, timeout=10.0)
+    except Exception:
+        return False
 
 
 def _receipt(
