@@ -214,7 +214,9 @@ budgets, or lower confidence floors to force progress. Report any remaining limi
   for it up to 15 seconds plus 50 ms per character (capped at 120 seconds on direct actions or the
   task's slice), so a field slower than that reports `uncertain_effect` while it may still be
   taking the text in. A long UIA value may be truncated even when the field received all text;
-  check the application result.
+  check the application result. Some web editors draw their placeholder as page text, so
+  emptying one reports `uncertain_effect` although it worked: inspect, and continue if only the
+  placeholder is left.
 - **Low confidence:** check competing candidates before touching thresholds. Duplicate
   controls, missing values, or ambiguous field relationships need corrected state or
   instructions. A threshold change needs outcomes that show which decisions were correct.

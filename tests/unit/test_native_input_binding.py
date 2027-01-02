@@ -198,6 +198,34 @@ def test_typing_reads_full_text_pattern_before_capped_value(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("framework", "value", "value_pattern", "observed"),
+    [
+        ("Chrome", "", True, ""),
+        ("Chrome", "typed", True, "Message"),
+        ("Chrome", "", False, "Message"),
+        ("WPF", "", True, "Message"),
+    ],
+)
+def test_an_empty_chromium_field_does_not_read_as_its_placeholder(
+    monkeypatch, framework, value, value_pattern, observed
+):
+    text = NS(DocumentRange=NS(GetText=lambda _: "Message"))
+    _, props, worker, handle, window = _typing_reader_fixture(monkeypatch)
+    props.update({uia.PROP_FRAMEWORK: framework, uia.PROP_VALUE: value})
+    patterns = {"UIA_TextPatternId": text, "UIA_ValuePatternId": NS() if value_pattern else None}
+    monkeypatch.setattr(native_input, "_pattern", lambda _element, name, _fallback: patterns[name])
+    assert native_input._typing_value(worker, handle, window) == observed
+
+
+@pytest.mark.parametrize(
+    ("observed", "expected", "holds"),
+    [("\n", "", True), ("\r\n", "", True), ("left", "", False), ("\n", "text", False), ("", "\n", False)],
+)
+def test_a_blank_paragraph_confirms_only_a_cleared_field(observed, expected, holds):
+    assert native_input._holds(observed, expected) is holds
+
+
+@pytest.mark.parametrize(
     "failure", [None, "stale", "root", "process", "class", "password", "timeout", "changed", "cached"]
 )
 def test_typing_native_edit_readback_is_full_and_bound_to_approved_window(monkeypatch, failure):
