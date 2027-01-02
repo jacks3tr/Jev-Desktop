@@ -793,7 +793,7 @@ def execute(
                     "text was dispatched but the field has no readable confirmation; inspect before retrying",
                     mechanism=mechanism,
                 )
-            while confirm and observed is not None and not _holds(observed, expected):
+            while confirm and observed is not None and not _confirmed(worker, handle, observed, expected):
                 if time.monotonic() >= mono_deadline:
                     raise UncertainEffect(
                         "text was dispatched but the field has not confirmed it; inspect before retrying",
@@ -815,7 +815,7 @@ def execute(
                 f"text was dispatched but readback failed: {exc}",
                 mechanism=mechanism,
             ) from exc
-        if observed is not None and not _holds(observed, expected):
+        if observed is not None and not _confirmed(worker, handle, observed, expected):
             type_notes.append("observed value differs from dispatched text")
         return _receipt(request, mechanism, inserted, started, notes=tuple(type_notes))
 
@@ -888,10 +888,28 @@ def _newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _holds(observed: str, expected: str) -> bool:
-    observed = _newlines(observed)
-    # A cleared rich editor still reports the line break of its one blank paragraph.
-    return observed == expected or (not expected and not observed.strip("\n"))
+def _confirmed(worker: uia.UiaWorker, handle: uia.ElementHandle, observed: str, expected: str) -> bool:
+    return _newlines(observed) == expected or (not expected and _chromium_empty(worker, handle))
+
+
+def _chromium_empty(worker: uia.UiaWorker, handle: uia.ElementHandle) -> bool:
+    """Whether a Chromium field is empty, which its text cannot show.
+
+    The text pattern of an empty field returns its placeholder or accessible name. The value
+    pattern returns nothing, or the line break of a rich editor's one blank paragraph. Reading
+    the pattern, not the property, makes a failed read raise instead of looking empty.
+    """
+
+    def read(_worker: uia.UiaWorker) -> bool:
+        if handle.element.GetCurrentPropertyValue(uia.PROP_FRAMEWORK) != "Chrome":
+            return False
+        pattern = _pattern(handle.element, "UIA_ValuePatternId", 10002)
+        return pattern is not None and pattern.CurrentValue in ("", "\n")
+
+    try:
+        return worker.submit(read, timeout=10.0)
+    except Exception:
+        return False
 
 
 def _receipt(
@@ -1082,13 +1100,6 @@ def _typing_value(
         # Never ask either a text pattern or the native control for password contents.
         if element.GetCurrentPropertyValue(uia.PROP_PASSWORD) is not False:
             return None
-        # The text of an empty Chromium field reads as its placeholder or accessible name.
-        if (
-            element.GetCurrentPropertyValue(uia.PROP_FRAMEWORK) == "Chrome"
-            and element.GetCurrentPropertyValue(uia.PROP_VALUE) == ""
-            and _pattern(element, "UIA_ValuePatternId", 10002) is not None
-        ):
-            return ""
         pattern = _pattern(element, "UIA_TextPatternId", 10014)
         if pattern is not None:
             try:
