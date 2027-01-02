@@ -140,6 +140,13 @@ def test_clearing_is_confirmed_only_by_an_empty_chromium_value(monkeypatch, fram
             act()
 
 
+def test_clearing_is_not_confirmed_while_an_image_is_left(monkeypatch):
+    act, _ = typing(monkeypatch, Field(value="\n"), "")
+    monkeypatch.setattr(native_input, "_typing_value", lambda *_: "\ufffc\n")
+    with pytest.raises(UncertainEffect, match="has not confirmed"):
+        act()
+
+
 def test_typed_text_is_never_confirmed_by_an_empty_value(monkeypatch):
     act, _ = typing(monkeypatch, Field(), "text")
     monkeypatch.setattr(native_input, "_typing_value", lambda *_: "Message")

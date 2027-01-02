@@ -793,7 +793,10 @@ def execute(
                     "text was dispatched but the field has no readable confirmation; inspect before retrying",
                     mechanism=mechanism,
                 )
-            while confirm and observed is not None and not _confirmed(worker, handle, observed, expected):
+            while confirm and observed is not None and _newlines(observed) != expected:
+                # An embedded object, such as an image, is in the text but not in the value.
+                if not expected and "\ufffc" not in observed and _chromium_empty(worker, handle):
+                    break
                 if time.monotonic() >= mono_deadline:
                     raise UncertainEffect(
                         "text was dispatched but the field has not confirmed it; inspect before retrying",
@@ -815,7 +818,7 @@ def execute(
                 f"text was dispatched but readback failed: {exc}",
                 mechanism=mechanism,
             ) from exc
-        if observed is not None and not _confirmed(worker, handle, observed, expected):
+        if not confirm and observed is not None and _newlines(observed) != expected:
             type_notes.append("observed value differs from dispatched text")
         return _receipt(request, mechanism, inserted, started, notes=tuple(type_notes))
 
@@ -886,10 +889,6 @@ def _line_break_pattern(worker: uia.UiaWorker, handle: uia.ElementHandle, reques
 
 def _newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-def _confirmed(worker: uia.UiaWorker, handle: uia.ElementHandle, observed: str, expected: str) -> bool:
-    return _newlines(observed) == expected or (not expected and _chromium_empty(worker, handle))
 
 
 def _chromium_empty(worker: uia.UiaWorker, handle: uia.ElementHandle) -> bool:
